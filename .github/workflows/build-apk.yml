@@ -46,7 +46,13 @@ jobs:
       - name: Build APK
         run: |
           chmod +x android/gradlew
-          cd android && ./gradlew assembleDebug
+          cd android
+          # Maven sometimes answers 429 (too many requests), so retry.
+          for attempt in 1 2 3; do
+            ./gradlew assembleDebug && exit 0
+            sleep 90
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
