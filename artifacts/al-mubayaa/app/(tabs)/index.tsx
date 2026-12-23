@@ -1160,6 +1160,8 @@ export default function GameScreen() {
       bannerTimerRef.current = null;
     }
     isAnimatingRef.current = false;
+    setHasStarted(false);
+    setPlayerNames({ A: '', B: '', C: '' });
     setBoard(createInitialBoard());
     setWarehouses(createEmptyWarehouses());
     setActivePlayer('A');
@@ -1580,12 +1582,23 @@ export default function GameScreen() {
         </Pressable>
       </ScrollView>
 
+      <Modal
+        animationType="fade"
+        transparent
+        visible={centerBanner !== null}
+        statusBarTranslucent
+        navigationBarTranslucent
+        onRequestClose={dismissBannerNow}
+      >
       {centerBanner ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="إغلاق اللافتة"
           onPress={dismissBannerNow}
-          style={styles.bannerOverlay}
+          style={[
+            styles.bannerOverlay,
+            centerBanner.kind === 'turn' ? styles.fullscreenTurnOverlay : null,
+          ]}
           testID={
             centerBanner.kind === 'capture' ? 'capture-banner' : 'turn-banner'
           }
@@ -1593,6 +1606,7 @@ export default function GameScreen() {
           <View
             style={[
               styles.bannerCard,
+              centerBanner.kind === 'turn' ? styles.fullscreenTurnCard : null,
               {
                 backgroundColor: colors.card,
                 borderColor: getPlayerColor(centerBanner.player, colors),
@@ -1607,7 +1621,9 @@ export default function GameScreen() {
                     { color: colors.foreground },
                   ]}
                 >
-                  {centerBanner.counts.length === 1
+                  {centerBanner.total === 1
+                    ? `حصل ${centerBanner.playerName} على حرتوشة`
+                    : centerBanner.counts.length === 1
                     ? `حصل ${centerBanner.playerName} على ${centerBanner.total}`
                     : `حصل ${centerBanner.playerName} على`}
                 </Text>
@@ -1653,6 +1669,7 @@ export default function GameScreen() {
           </View>
         </Pressable>
       ) : null}
+      </Modal>
 
       <Modal
         animationType="fade"
@@ -2250,16 +2267,15 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   bannerOverlay: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
+    flex: 1,
     backgroundColor: 'rgba(8, 10, 8, 0.56)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: 24,
     zIndex: 50,
+  },
+  fullscreenTurnOverlay: {
+    padding: 0,
   },
   bannerCard: {
     width: '100%',
@@ -2270,6 +2286,14 @@ const styles = StyleSheet.create({
     paddingVertical: 20,
     alignItems: 'center',
     gap: 6,
+  },
+  fullscreenTurnCard: {
+    flex: 1,
+    width: '100%',
+    maxWidth: '100%',
+    borderRadius: 0,
+    borderWidth: 0,
+    justifyContent: 'center',
   },
   bannerTitle: {
     fontFamily: 'Amiri_700Bold',
