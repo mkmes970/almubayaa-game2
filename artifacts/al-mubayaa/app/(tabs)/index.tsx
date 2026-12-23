@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Capacitor } from '@capacitor/core';
 import { Feather } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -19,29 +20,39 @@ import {
   BOX_ORDER,
   PLAYER_BOXES,
   addEliminationBeads,
+  computeAuctionItems,
   createEmptyBoard,
-  createEmptyWarehouses,
   createEmptyBoxLossHistory,
+  createEmptyWarehouses,
   createInitialBoard,
   createInitialBoxOwners,
   findWinner,
   firstPlayerWithSeeds,
+  getFillableBoxesForPlayer,
   getRoundStarter,
   nextPlayerWithSeeds,
   simulateMove,
   simulateRoundTwoMove,
 } from '@/gameEngine';
 import type {
+  AuctionItem,
   Board,
+  BoxId,
   BoxLossHistory,
   BoxOwners,
-  BoxId,
   MoveAction,
   PlayerId,
   Warehouses,
 } from '@/gameEngine';
 import { useColors } from '@/hooks/useColors';
 import { KeyboardAwareScrollViewCompat } from '@/components/KeyboardAwareScrollViewCompat';
+import {
+  playCaptureSound,
+  playDropSound,
+  playFinalDropSound,
+  playPurchasedDepositSound,
+  playWinSound,
+} from '@/utils/soundEffects';
 
 // The browser preview has no system bars, so it simulates them. The APK has real ones.
 const isBrowserPreview =
@@ -50,6 +61,11 @@ const TOP_BOXES: readonly BoxId[] = ['A3', 'A2', 'A1'];
 const WAREHOUSE_ORDER: readonly PlayerId[] = ['A', 'B', 'C'];
 const ANIMATION_STEP_MS = 280;
 const FAST_ANIMATION_STEP_MS = 170;
+const FINAL_DROP_HOLD_MS = 520;
+const CAPTURE_BANNER_MS = 3000;
+const TURN_BANNER_MS = 1500;
+const STORAGE_KEY = 'al-mubayaa:game-state:v2';
+
 type GamePhase =
   | 'round1'
   | 'round-finished'
@@ -58,6 +74,41 @@ type GamePhase =
   | 'round-play'
   | 'winner';
 type PlayerNames = Record<PlayerId, string>;
+type FlashTone = 'red' | 'blue';
+type FlashState = { box: BoxId; tone: FlashTone } | null;
+
+type CenterBanner =
+  | {
+      kind: 'capture';
+      player: PlayerId;
+      playerName: string;
+      counts: number[];
+      total: number;
+      nextTurnPlayer: PlayerId | null;
+    }
+  | {
+      kind: 'turn';
+      player: PlayerId;
+      playerName: string;
+    };
+
+type SavedGameState = {
+  hasStarted: boolean;
+  playerNames: PlayerNames;
+  board: Board;
+  warehouses: Warehouses;
+  activePlayer: PlayerId;
+  roundNumber: number;
+  pendingBox: BoxId | null;
+  phase: GamePhase;
+  boxOwners: BoxOwners;
+  boxLossHistory: BoxLossHistory;
+  purchasedBoxes: BoxId[];
+  auctionItems: AuctionItem[];
+  playersWithoutBoxesAtRoundStart: PlayerId[];
+  winner: PlayerId | null;
+  isMuted: boolean;
+};
 
 function getPlayerColor(
   player: PlayerId,
@@ -90,7 +141,7 @@ type ScoreBoxProps = {
   ownerName: string;
   activePlayer: PlayerId;
   pendingBox: BoxId | null;
-  flashBox: BoxId | null;
+  flashTone: FlashTone | null;
   canInteract: boolean;
   isSetupSelectable: boolean;
   isAuctionSelectable: boolean;
@@ -106,7 +157,7 @@ function ScoreBox({
   ownerName,
   activePlayer,
   pendingBox,
-  flashBox,
+  flashTone,
   canInteract,
   isSetupSelectable,
   isAuctionSelectable,
@@ -117,7 +168,9 @@ function ScoreBox({
   const blinkOpacity = useRef(new Animated.Value(1)).current;
   const isActivePlayer = owner === activePlayer;
   const isBlinking = pendingBox === box;
-  const isFlashing = flashBox === box;
+  const isFlashingRed = flashTone === 'red';
+  const isFlashingBlue = flashTone === 'blue';
+  const isFlashing = isFlashingRed || isFlashingBlue;
   const isOwnedByAnotherPlayer = owner !== player;
   const isHighlighted =
     isActivePlayer ||
@@ -156,6 +209,8 @@ function ScoreBox({
     return () => blink.stop();
   }, [blinkOpacity, isBlinking]);
 
+  const ownerColor = getPlayerColor(owner, colors);
+
   return (
     <Pressable
       accessibilityRole="button"
@@ -166,27 +221,39 @@ function ScoreBox({
       style={({ pressed }) => [
         styles.scoreBox,
         {
-          backgroundColor: isFlashing
-            ? colors.destructive
-            : isBlinking
-              ? colors.accent
-              : isAuctionSelectable || isSetupSelectable
+          backgroundColor: isFlashingBlue
+            ? colors.flashBlue
+            : isFlashingRed
+              ? colors.flashRed
+              : isBlinking
                 ? colors.accent
-                : colors.tile,
-          borderColor: isFlashing
-            ? colors.destructive
-            : isOwnedByAnotherPlayer
-              ? getPlayerColor(owner, colors)
-              : isHighlighted
-                ? colors.primary
-                : colors.tileBorder,
+                : isAuctionSelectable || isSetupSelectable
+                  ? colors.accent
+                  : colors.tile,
+          borderColor: isFlashingBlue
+            ? colors.flashBlue
+            : isFlashingRed
+              ? colors.flashRed
+              : isOwnedByAnotherPlayer
+                ? ownerColor
+                : isHighlighted
+                  ? colors.primary
+                  : colors.tileBorder,
           borderWidth:
             isFlashing || isBlinking || isOwnedByAnotherPlayer
               ? 2.5
               : isActivePlayer
                 ? 1.5
                 : 1,
-          opacity: isFlashing ? 1 : isHighlighted ? (pressed ? 0.76 : 1) : 0.42,
+          opacity: isFlashing
+            ? 1
+            : isHighlighted
+              ? pressed
+                ? 0.76
+                : 1
+              : isOwnedByAnotherPlayer
+                ? 0.72
+                : 0.42,
         },
       ]}
       testID={isBlinking ? `box-${box}-pending` : `box-${box}`}
@@ -194,12 +261,15 @@ function ScoreBox({
       <Animated.Text
         style={[
           styles.score,
+          isOwnedByAnotherPlayer && styles.scoreWithOwner,
           {
-            color: isFlashing
-              ? colors.destructiveForeground
-              : isHighlighted
-                ? colors.foreground
-                : colors.mutedForeground,
+            color: isFlashingBlue
+              ? colors.flashBlueForeground
+              : isFlashingRed
+                ? colors.flashRedForeground
+                : isHighlighted
+                  ? colors.foreground
+                  : colors.mutedForeground,
             opacity: blinkOpacity,
           },
         ]}
@@ -208,12 +278,24 @@ function ScoreBox({
         {score}
       </Animated.Text>
       {isOwnedByAnotherPlayer ? (
-        <View
+        <Text
           style={[
-            styles.ownerDot,
-            { backgroundColor: getPlayerColor(owner, colors) },
+            styles.boxOwnerName,
+            {
+              color: isFlashing
+                ? isFlashingBlue
+                  ? colors.flashBlueForeground
+                  : colors.flashRedForeground
+                : ownerColor,
+            },
           ]}
-        />
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.62}
+          testID={`box-${box}-owner`}
+        >
+          {ownerName}
+        </Text>
       ) : null}
     </Pressable>
   );
@@ -252,6 +334,7 @@ type WarehouseBoxProps = {
   name: string;
   score: number;
   activePlayer: PlayerId;
+  pulseToken: number | null;
 };
 
 function WarehouseBox({
@@ -259,9 +342,45 @@ function WarehouseBox({
   name,
   score,
   activePlayer,
+  pulseToken,
 }: WarehouseBoxProps) {
   const colors = useColors();
   const isActive = player === activePlayer;
+  const playerColor = getPlayerColor(player, colors);
+  const pulseAnim = useRef(new Animated.Value(0)).current;
+  const [showPlusOne, setShowPlusOne] = useState(false);
+
+  useEffect(() => {
+    if (!pulseToken) return;
+    setShowPlusOne(true);
+    pulseAnim.stopAnimation();
+    pulseAnim.setValue(0);
+
+    Animated.sequence([
+      Animated.timing(pulseAnim, {
+        toValue: 1,
+        duration: 180,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: false,
+      }),
+      Animated.delay(380),
+      Animated.timing(pulseAnim, {
+        toValue: 0,
+        duration: 240,
+        easing: Easing.in(Easing.quad),
+        useNativeDriver: false,
+      }),
+    ]).start(({ finished }) => {
+      if (finished) {
+        setShowPlusOne(false);
+      }
+    });
+  }, [pulseAnim, pulseToken]);
+
+  const badgeTranslateY = pulseAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [6, -6],
+  });
 
   return (
     <View
@@ -270,17 +389,40 @@ function WarehouseBox({
         styles.warehouseBox,
         {
           backgroundColor: colors.card,
-          borderColor: isActive ? colors.primary : colors.tileBorder,
-          borderWidth: isActive ? 1.5 : 1,
+          borderColor: showPlusOne
+            ? playerColor
+            : isActive
+              ? colors.primary
+              : colors.tileBorder,
+          borderWidth: showPlusOne ? 2 : isActive ? 1.5 : 1,
         },
       ]}
       testID={`warehouse-${player}`}
     >
+      {showPlusOne ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.plusOneBadge,
+            {
+              backgroundColor: playerColor,
+              opacity: pulseAnim,
+              transform: [{ translateY: badgeTranslateY }],
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.plusOneText,
+              { color: colors.primaryForeground },
+            ]}
+          >
+            +1
+          </Text>
+        </Animated.View>
+      ) : null}
       <Text
-        style={[
-          styles.warehousePlayer,
-          { color: getPlayerColor(player, colors) },
-        ]}
+        style={[styles.warehousePlayer, { color: playerColor }]}
         numberOfLines={1}
         adjustsFontSizeToFit
         minimumFontScale={0.68}
@@ -311,6 +453,7 @@ function isBoardEmpty(board: Board): boolean {
 export default function GameScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
+  const [hasHydrated, setHasHydrated] = useState(false);
   const [board, setBoard] = useState<Board>(() => createInitialBoard());
   const [warehouses, setWarehouses] = useState<Warehouses>(() =>
     createEmptyWarehouses(),
@@ -318,7 +461,7 @@ export default function GameScreen() {
   const [activePlayer, setActivePlayer] = useState<PlayerId>('A');
   const [roundNumber, setRoundNumber] = useState(1);
   const [pendingBox, setPendingBox] = useState<BoxId | null>(null);
-  const [flashBox, setFlashBox] = useState<BoxId | null>(null);
+  const [flashState, setFlashState] = useState<FlashState>(null);
   const [isAnimating, setIsAnimating] = useState(false);
   const [phase, setPhase] = useState<GamePhase>('round1');
   const [hasStarted, setHasStarted] = useState(false);
@@ -334,11 +477,9 @@ export default function GameScreen() {
     createEmptyBoxLossHistory(),
   );
   const [purchasedBoxes, setPurchasedBoxes] = useState<BoxId[]>([]);
-  const [auctionBoxes, setAuctionBoxes] = useState<BoxId[]>([]);
-  const [auctionForcedBuyers, setAuctionForcedBuyers] = useState<
-    Partial<Record<BoxId, PlayerId>>
-  >({});
-  const [purchaseTarget, setPurchaseTarget] = useState<BoxId | null>(null);
+  const [auctionItems, setAuctionItems] = useState<AuctionItem[]>([]);
+  const [activeAuctionItem, setActiveAuctionItem] =
+    useState<AuctionItem | null>(null);
   const [purchaseBuyer, setPurchaseBuyer] = useState<PlayerId | null>(null);
   const [purchaseAmount, setPurchaseAmount] = useState('');
   const [playersWithoutBoxesAtRoundStart, setPlayersWithoutBoxesAtRoundStart] =
@@ -346,12 +487,186 @@ export default function GameScreen() {
   const [winner, setWinner] = useState<PlayerId | null>(null);
   const [gameNotice, setGameNotice] = useState<string | null>(null);
   const [isResetOpen, setIsResetOpen] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [centerBanner, setCenterBanner] = useState<CenterBanner | null>(null);
+  const [warehousePulse, setWarehousePulse] = useState<{
+    player: PlayerId;
+    token: number;
+  } | null>(null);
+
   const isAnimatingRef = useRef(false);
+  const isMutedRef = useRef(false);
   const animationTokenRef = useRef(0);
   const animationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  isMutedRef.current = isMuted;
+
   const canStart = WAREHOUSE_ORDER.every(
     (player) => playerNames[player].trim().length > 0,
   );
+
+  // Hydrate saved state on mount.
+  useEffect(() => {
+    let cancelled = false;
+    async function hydrate() {
+      try {
+        const raw = await AsyncStorage.getItem(STORAGE_KEY);
+        if (!raw || cancelled) return;
+        const saved = JSON.parse(raw) as Partial<SavedGameState>;
+        if (!saved || typeof saved !== 'object') return;
+        if (saved.board && saved.warehouses && saved.boxOwners) {
+          setHasStarted(Boolean(saved.hasStarted));
+          if (saved.playerNames) setPlayerNames(saved.playerNames);
+          setBoard(saved.board);
+          setWarehouses(saved.warehouses);
+          if (saved.activePlayer) setActivePlayer(saved.activePlayer);
+          if (typeof saved.roundNumber === 'number') {
+            setRoundNumber(saved.roundNumber);
+          }
+          setPendingBox(saved.pendingBox ?? null);
+          if (saved.phase) setPhase(saved.phase);
+          setBoxOwners(saved.boxOwners);
+          if (saved.boxLossHistory) setBoxLossHistory(saved.boxLossHistory);
+          if (Array.isArray(saved.purchasedBoxes)) {
+            setPurchasedBoxes(saved.purchasedBoxes);
+          }
+          if (Array.isArray(saved.auctionItems)) {
+            setAuctionItems(saved.auctionItems);
+          }
+          if (Array.isArray(saved.playersWithoutBoxesAtRoundStart)) {
+            setPlayersWithoutBoxesAtRoundStart(
+              saved.playersWithoutBoxesAtRoundStart,
+            );
+          }
+          setWinner(saved.winner ?? null);
+          if (typeof saved.isMuted === 'boolean') {
+            setIsMuted(saved.isMuted);
+          }
+        }
+      } catch {
+        // Ignore invalid or inaccessible storage.
+      } finally {
+        if (!cancelled) setHasHydrated(true);
+      }
+    }
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist game state whenever stable state changes.
+  useEffect(() => {
+    if (!hasHydrated || isAnimating) return;
+    const payload: SavedGameState = {
+      hasStarted,
+      playerNames,
+      board,
+      warehouses,
+      activePlayer,
+      roundNumber,
+      pendingBox,
+      phase,
+      boxOwners,
+      boxLossHistory,
+      purchasedBoxes,
+      auctionItems,
+      playersWithoutBoxesAtRoundStart,
+      winner,
+      isMuted,
+    };
+    void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(payload)).catch(
+      () => {},
+    );
+  }, [
+    hasHydrated,
+    isAnimating,
+    hasStarted,
+    playerNames,
+    board,
+    warehouses,
+    activePlayer,
+    roundNumber,
+    pendingBox,
+    phase,
+    boxOwners,
+    boxLossHistory,
+    purchasedBoxes,
+    auctionItems,
+    playersWithoutBoxesAtRoundStart,
+    winner,
+    isMuted,
+  ]);
+
+  useEffect(
+    () => () => {
+      animationTokenRef.current += 1;
+      if (animationTimerRef.current) {
+        clearTimeout(animationTimerRef.current);
+      }
+      if (bannerTimerRef.current) {
+        clearTimeout(bannerTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  // Auto-dismiss timer for center banners.
+  useEffect(() => {
+    if (bannerTimerRef.current) {
+      clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    if (!centerBanner) return;
+
+    const delay =
+      centerBanner.kind === 'capture' ? CAPTURE_BANNER_MS : TURN_BANNER_MS;
+
+    bannerTimerRef.current = setTimeout(() => {
+      bannerTimerRef.current = null;
+      if (
+        centerBanner.kind === 'capture' &&
+        centerBanner.nextTurnPlayer !== null
+      ) {
+        const nextPlayer = centerBanner.nextTurnPlayer;
+        setCenterBanner({
+          kind: 'turn',
+          player: nextPlayer,
+          playerName: playerNames[nextPlayer] || nextPlayer,
+        });
+      } else {
+        setCenterBanner(null);
+      }
+    }, delay);
+
+    return () => {
+      if (bannerTimerRef.current) {
+        clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = null;
+      }
+    };
+  }, [centerBanner, playerNames]);
+
+  function dismissBannerNow() {
+    if (bannerTimerRef.current) {
+      clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    if (
+      centerBanner?.kind === 'capture' &&
+      centerBanner.nextTurnPlayer !== null
+    ) {
+      const nextPlayer = centerBanner.nextTurnPlayer;
+      setCenterBanner({
+        kind: 'turn',
+        player: nextPlayer,
+        playerName: playerNames[nextPlayer] || nextPlayer,
+      });
+    } else {
+      setCenterBanner(null);
+    }
+  }
 
   function startGame() {
     if (!canStart) return;
@@ -363,23 +678,13 @@ export default function GameScreen() {
     setHasStarted(true);
   }
 
-  useEffect(
-    () => () => {
-      animationTokenRef.current += 1;
-      if (animationTimerRef.current) {
-        clearTimeout(animationTimerRef.current);
-      }
-    },
-    [],
-  );
-
   function finishRound(
     finalBoard: Board,
     finalWarehouses: Warehouses,
     eliminatedPlayers = playersWithoutBoxesAtRoundStart,
   ) {
     setPendingBox(null);
-    setFlashBox(null);
+    setFlashState(null);
     setBoard(finalBoard);
     const roundWinner = isBoardEmpty(finalBoard)
       ? findWinner(finalWarehouses)
@@ -390,6 +695,8 @@ export default function GameScreen() {
       setWinner(roundWinner);
       setPhase('winner');
       setGameNotice(null);
+      setCenterBanner(null);
+      playWinSound(isMutedRef.current);
       return;
     }
 
@@ -404,8 +711,9 @@ export default function GameScreen() {
     finalWarehouses: Warehouses,
     result: 'captured' | 'pending' | 'invalid',
     nextPendingBox: BoxId | null,
+    capturedCounts: number[],
   ) {
-    setFlashBox(null);
+    setFlashState(null);
     if (result !== 'captured') {
       setPendingBox(result === 'pending' ? nextPendingBox : null);
       setGameNotice(result === 'invalid' ? 'تعذر إكمال التوزيع.' : null);
@@ -415,8 +723,21 @@ export default function GameScreen() {
     }
 
     setPendingBox(null);
+    const totalCaptured = capturedCounts.reduce((sum, count) => sum + count, 0);
+
     if (isBoardEmpty(finalBoard)) {
+      const roundWinner = findWinner(finalWarehouses);
       finishRound(finalBoard, finalWarehouses);
+      if (!roundWinner && capturedCounts.length > 0) {
+        setCenterBanner({
+          kind: 'capture',
+          player,
+          playerName: playerNames[player] || player,
+          counts: capturedCounts,
+          total: totalCaptured,
+          nextTurnPlayer: null,
+        });
+      }
       isAnimatingRef.current = false;
       setIsAnimating(false);
       return;
@@ -432,15 +753,57 @@ export default function GameScreen() {
     } else {
       setActivePlayer(nextPlayer);
       setGameNotice(null);
+      if (capturedCounts.length > 0) {
+        setCenterBanner({
+          kind: 'capture',
+          player,
+          playerName: playerNames[player] || player,
+          counts: capturedCounts,
+          total: totalCaptured,
+          nextTurnPlayer: nextPlayer,
+        });
+      } else {
+        setCenterBanner({
+          kind: 'turn',
+          player: nextPlayer,
+          playerName: playerNames[nextPlayer] || nextPlayer,
+        });
+      }
     }
     isAnimatingRef.current = false;
     setIsAnimating(false);
   }
 
-  function applyAction(action: MoveAction, player: PlayerId) {
-    setFlashBox(
-      action.seeds > 0 || (action.warehouseSeeds ?? 0) > 0 ? action.box : null,
-    );
+  function applyAction(
+    action: MoveAction,
+    player: PlayerId,
+    isFirstCaptureAction: boolean,
+  ) {
+    if (action.kind === 'drop') {
+      const tone: FlashTone = action.isFinalDrop ? 'blue' : 'red';
+      setFlashState({ box: action.box, tone });
+
+      const storedSeeds = action.warehouseSeeds ?? 0;
+      if (storedSeeds > 0 && action.warehousePlayer) {
+        playPurchasedDepositSound(isMutedRef.current);
+        setWarehousePulse({
+          player: action.warehousePlayer,
+          token: Date.now() + Math.random(),
+        });
+      } else if (action.isFinalDrop) {
+        playFinalDropSound(isMutedRef.current);
+      } else {
+        playDropSound(isMutedRef.current);
+      }
+    } else if (action.kind === 'capture') {
+      setFlashState(null);
+      if (isFirstCaptureAction) {
+        playCaptureSound(isMutedRef.current);
+      }
+    } else {
+      setFlashState(null);
+    }
+
     setBoard((current) => ({
       ...current,
       [action.box]: current[action.box] + action.seeds,
@@ -456,36 +819,15 @@ export default function GameScreen() {
     }
   }
 
-  function getFillableBoxesForPlayer(player: PlayerId): BoxId[] {
-    const homeBoxes = PLAYER_BOXES[player];
-    const currentEmptyBoxes = homeBoxes.filter(
-      (box) =>
-        boxOwners[box] === player &&
-        board[box] === 0 &&
-        !purchasedBoxes.includes(box),
+  function getFillableForPlayer(player: PlayerId): BoxId[] {
+    return getFillableBoxesForPlayer(
+      player,
+      board,
+      boxOwners,
+      purchasedBoxes,
+      boxLossHistory,
+      playersWithoutBoxesAtRoundStart,
     );
-    const filledHomeBoxes = homeBoxes.filter(
-      (box) => boxOwners[box] === player && board[box] > 0,
-    ).length;
-    const remainingHomeSlots = Math.max(
-      0,
-      homeBoxes.length - filledHomeBoxes - currentEmptyBoxes.length,
-    );
-    const oldestLostBoxes = boxLossHistory[player].filter(
-      (box) =>
-        homeBoxes.includes(box) &&
-        boxOwners[box] !== player &&
-        board[box] === 0,
-    );
-    const reclaimLimit = playersWithoutBoxesAtRoundStart.includes(player)
-      ? filledHomeBoxes > 0
-        ? 0
-        : 1
-      : remainingHomeSlots;
-    return [
-      ...currentEmptyBoxes,
-      ...oldestLostBoxes.slice(0, Math.min(remainingHomeSlots, reclaimLimit)),
-    ];
   }
 
   function handleBoxPress(box: BoxId) {
@@ -493,12 +835,12 @@ export default function GameScreen() {
 
     if (phase === 'round-setup') {
       const player = WAREHOUSE_ORDER.find((candidate) =>
-        getFillableBoxesForPlayer(candidate).includes(box),
+        getFillableForPlayer(candidate).includes(box),
       );
       if (!player || board[box] !== 0 || warehouses[player] < 10) return;
-      const previousOwner = boxOwners[box];
 
       triggerHaptic();
+      playDropSound(isMutedRef.current);
       setBoard((current) => ({ ...current, [box]: 10 }));
       setWarehouses((current) => ({
         ...current,
@@ -508,29 +850,20 @@ export default function GameScreen() {
       setPurchasedBoxes((current) =>
         current.filter((purchased) => purchased !== box),
       );
-      setBoxLossHistory((current) => {
-        const updated = {
-          A: current.A.filter((lostBox) => lostBox !== box),
-          B: current.B.filter((lostBox) => lostBox !== box),
-          C: current.C.filter((lostBox) => lostBox !== box),
-        };
-        if (
-          previousOwner !== player &&
-          PLAYER_BOXES[previousOwner].includes(box) &&
-          !updated[previousOwner].includes(box)
-        ) {
-          updated[previousOwner] = [...updated[previousOwner], box];
-        }
-        return updated;
-      });
+      setBoxLossHistory((current) => ({
+        A: current.A.filter((entry) => entry.box !== box),
+        B: current.B.filter((entry) => entry.box !== box),
+        C: current.C.filter((entry) => entry.box !== box),
+      }));
       return;
     }
 
     if (phase === 'round-auction') {
-      if (!auctionBoxes.includes(box)) return;
+      const item = auctionItems.find((candidate) => candidate.box === box);
+      if (!item) return;
       triggerHaptic();
-      setPurchaseTarget(box);
-      setPurchaseBuyer(auctionForcedBuyers[box] ?? null);
+      setActiveAuctionItem(item);
+      setPurchaseBuyer(null);
       setPurchaseAmount('');
       return;
     }
@@ -551,6 +884,8 @@ export default function GameScreen() {
 
     triggerHaptic();
     setGameNotice(null);
+    setCenterBanner(null);
+
     const simulation =
       phase === 'round1'
         ? simulateMove(board, warehouses, box, activePlayer)
@@ -567,13 +902,14 @@ export default function GameScreen() {
     }
 
     setPendingBox(null);
-    setFlashBox(null);
+    setFlashState(null);
     const token = animationTokenRef.current + 1;
     animationTokenRef.current = token;
     isAnimatingRef.current = true;
     setIsAnimating(true);
 
     let actionIndex = 0;
+    let playedCaptureSound = false;
     const stepDelay =
       simulation.actions.length > 30
         ? FAST_ANIMATION_STEP_MS
@@ -591,6 +927,7 @@ export default function GameScreen() {
           simulation.warehouses,
           simulation.result,
           simulation.pendingBox,
+          simulation.capturedCounts,
         );
         animationTimerRef.current = null;
         return;
@@ -598,8 +935,16 @@ export default function GameScreen() {
 
       const action = simulation.actions[actionIndex];
       actionIndex += 1;
-      applyAction(action, activePlayer);
-      animationTimerRef.current = setTimeout(animateNextAction, stepDelay);
+      const isFirstCapture = action.kind === 'capture' && !playedCaptureSound;
+      if (isFirstCapture) playedCaptureSound = true;
+
+      applyAction(action, activePlayer, isFirstCapture);
+
+      const nextDelay =
+        action.kind === 'drop' && action.isFinalDrop
+          ? FINAL_DROP_HOLD_MS
+          : stepDelay;
+      animationTimerRef.current = setTimeout(animateNextAction, nextDelay);
     }
 
     animateNextAction();
@@ -614,9 +959,10 @@ export default function GameScreen() {
     setBoard(createEmptyBoard());
     setActivePlayer(getRoundStarter(nextRound));
     setPlayersWithoutBoxesAtRoundStart(alreadyEliminated);
-    setAuctionBoxes([]);
-    setAuctionForcedBuyers({});
+    setAuctionItems([]);
+    setActiveAuctionItem(null);
     setPendingBox(null);
+    setCenterBanner(null);
     setGameNotice(null);
     setPhase('round-setup');
     triggerHaptic();
@@ -633,25 +979,31 @@ export default function GameScreen() {
     setPlayersWithoutBoxesAtRoundStart(eliminatedPlayers);
     const starter = getRoundStarter(roundNumber);
     const firstPlayer = firstPlayerWithSeeds(roundBoard, starter, roundOwners);
-    setActivePlayer(firstPlayer ?? starter);
+    const nextActive = firstPlayer ?? starter;
+    setActivePlayer(nextActive);
     if (isBoardEmpty(roundBoard)) {
       finishRound(roundBoard, roundWarehouses, eliminatedPlayers);
       return;
     }
     setPhase('round-play');
+    setCenterBanner({
+      kind: 'turn',
+      player: nextActive,
+      playerName: playerNames[nextActive] || nextActive,
+    });
   }
 
   function beginRoundAuction() {
-    const emptyBoxes = BOX_ORDER.filter(
-      (box) =>
-        board[box] === 0 &&
-        boxOwners[box] === getPlayerForBox(box) &&
-        !purchasedBoxes.includes(box),
+    const items = computeAuctionItems(
+      board,
+      boxOwners,
+      purchasedBoxes,
+      boxLossHistory,
     );
-    setAuctionBoxes(emptyBoxes);
-    setAuctionForcedBuyers({});
+    setAuctionItems(items);
+    setActiveAuctionItem(null);
     setGameNotice(null);
-    if (emptyBoxes.length > 0) {
+    if (items.length > 0) {
       setPhase('round-auction');
     } else {
       beginRoundPlay();
@@ -660,75 +1012,138 @@ export default function GameScreen() {
   }
 
   function cancelPurchase() {
-    setPurchaseTarget(null);
+    setActiveAuctionItem(null);
     setPurchaseBuyer(null);
     setPurchaseAmount('');
   }
 
+  function completeFreeSplit(item: AuctionItem, chosenPlayer: PlayerId) {
+    const { originalOwner } = item;
+    const otherOpponent = WAREHOUSE_ORDER.find(
+      (player) => player !== originalOwner && player !== chosenPlayer,
+    );
+    if (!otherOpponent) return;
+
+    const sibling = auctionItems.find(
+      (candidate) =>
+        candidate.box !== item.box &&
+        candidate.mode === 'free-split' &&
+        candidate.originalOwner === originalOwner,
+    );
+
+    const updatedOwners: BoxOwners = {
+      ...boxOwners,
+      [item.box]: chosenPlayer,
+      ...(sibling ? { [sibling.box]: otherOpponent } : {}),
+    };
+
+    const boxesAssigned = sibling ? [item.box, sibling.box] : [item.box];
+    const updatedPurchased = [...purchasedBoxes];
+    for (const assignedBox of boxesAssigned) {
+      if (!updatedPurchased.includes(assignedBox)) {
+        updatedPurchased.push(assignedBox);
+      }
+    }
+
+    const existingHistory = boxLossHistory[originalOwner].filter(
+      (entry) => !boxesAssigned.includes(entry.box),
+    );
+    const updatedLossHistory: BoxLossHistory = {
+      ...boxLossHistory,
+      [originalOwner]: [
+        ...existingHistory,
+        ...boxesAssigned.map((assignedBox) => ({
+          box: assignedBox,
+          lostInRound: roundNumber,
+          acquisition: 'free-split' as const,
+        })),
+      ],
+    };
+
+    const remainingItems = auctionItems.filter(
+      (candidate) => !boxesAssigned.includes(candidate.box),
+    );
+
+    setBoxOwners(updatedOwners);
+    setPurchasedBoxes(updatedPurchased);
+    setBoxLossHistory(updatedLossHistory);
+    setAuctionItems(remainingItems);
+    setActiveAuctionItem(null);
+    setPurchaseBuyer(null);
+    setPurchaseAmount('');
+    triggerHaptic();
+
+    if (remainingItems.length === 0) {
+      beginRoundPlay(board, updatedOwners, warehouses);
+    }
+  }
+
   function completePurchase() {
-    if (!purchaseTarget || !purchaseBuyer) return;
+    if (!activeAuctionItem || !purchaseBuyer) return;
     const amount = Number(purchaseAmount);
     if (!Number.isSafeInteger(amount) || amount < 0) return;
 
-    const originalOwner = getPlayerForBox(purchaseTarget);
+    const targetBox = activeAuctionItem.box;
+    const originalOwner = activeAuctionItem.originalOwner;
     const seller = WAREHOUSE_ORDER.find(
       (player) => player !== originalOwner && player !== purchaseBuyer,
     );
     if (!seller) return;
 
-    const updatedWarehouses = {
+    const updatedWarehouses: Warehouses = {
       ...warehouses,
       [purchaseBuyer]: warehouses[purchaseBuyer] - amount,
       [seller]: warehouses[seller] + amount,
     };
-    const updatedOwners = {
+    const updatedOwners: BoxOwners = {
       ...boxOwners,
-      [purchaseTarget]: purchaseBuyer,
+      [targetBox]: purchaseBuyer,
     };
-    const wasForced = auctionForcedBuyers[purchaseTarget] !== undefined;
-    const siblingBox = !wasForced
-      ? auctionBoxes.find(
-          (box) =>
-            box !== purchaseTarget &&
-            getPlayerForBox(box) === originalOwner &&
-            auctionForcedBuyers[box] === undefined,
+
+    const existingEntry = boxLossHistory[originalOwner].find(
+      (entry) => entry.box === targetBox,
+    );
+    const lostRound =
+      activeAuctionItem.reAuctionFromRound ??
+      existingEntry?.lostInRound ??
+      roundNumber;
+
+    const updatedOwnerHistory = existingEntry
+      ? boxLossHistory[originalOwner].map((entry) =>
+          entry.box === targetBox
+            ? { ...entry, lostInRound: lostRound, acquisition: 'paid' as const }
+            : entry,
         )
-      : undefined;
-    const forcedSiblingBuyer = siblingBox
-      ? WAREHOUSE_ORDER.find(
-          (player) => player !== originalOwner && player !== purchaseBuyer,
-        )
-      : undefined;
-    const nextLossHistory = {
+      : [
+          ...boxLossHistory[originalOwner],
+          {
+            box: targetBox,
+            lostInRound: lostRound,
+            acquisition: 'paid' as const,
+          },
+        ];
+
+    const updatedLossHistory: BoxLossHistory = {
       ...boxLossHistory,
-      [originalOwner]: boxLossHistory[originalOwner].includes(purchaseTarget)
-        ? boxLossHistory[originalOwner]
-        : [...boxLossHistory[originalOwner], purchaseTarget],
+      [originalOwner]: updatedOwnerHistory,
     };
 
     setWarehouses(updatedWarehouses);
     setBoxOwners(updatedOwners);
-    setBoxLossHistory(nextLossHistory);
+    setBoxLossHistory(updatedLossHistory);
     setPurchasedBoxes((current) =>
-      current.includes(purchaseTarget) ? current : [...current, purchaseTarget],
+      current.includes(targetBox) ? current : [...current, targetBox],
     );
-    const remainingAuctionBoxes = auctionBoxes.filter(
-      (box) => box !== purchaseTarget,
+
+    const remainingItems = auctionItems.filter(
+      (candidate) => candidate.box !== targetBox,
     );
-    setAuctionBoxes(remainingAuctionBoxes);
-    setAuctionForcedBuyers((current) => {
-      const updated = { ...current };
-      delete updated[purchaseTarget];
-      if (siblingBox && forcedSiblingBuyer) {
-        updated[siblingBox] = forcedSiblingBuyer;
-      }
-      return updated;
-    });
-    setPurchaseTarget(null);
+    setAuctionItems(remainingItems);
+    setActiveAuctionItem(null);
     setPurchaseBuyer(null);
     setPurchaseAmount('');
 
-    if (remainingAuctionBoxes.length === 0) {
+    if (remainingItems.length === 0) {
       beginRoundPlay(board, updatedOwners, updatedWarehouses);
     }
     triggerHaptic();
@@ -740,26 +1155,31 @@ export default function GameScreen() {
       clearTimeout(animationTimerRef.current);
       animationTimerRef.current = null;
     }
+    if (bannerTimerRef.current) {
+      clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
     isAnimatingRef.current = false;
     setBoard(createInitialBoard());
     setWarehouses(createEmptyWarehouses());
     setActivePlayer('A');
     setRoundNumber(1);
     setPendingBox(null);
-    setFlashBox(null);
+    setFlashState(null);
     setPhase('round1');
     setBoxOwners(createInitialBoxOwners());
     setBoxLossHistory(createEmptyBoxLossHistory());
     setPurchasedBoxes([]);
-    setAuctionBoxes([]);
-    setAuctionForcedBuyers({});
-    setPurchaseTarget(null);
+    setAuctionItems([]);
+    setActiveAuctionItem(null);
     setPurchaseBuyer(null);
     setPurchaseAmount('');
     setIsAnimating(false);
     setPlayersWithoutBoxesAtRoundStart([]);
     setWinner(null);
     setGameNotice(null);
+    setCenterBanner(null);
+    setWarehousePulse(null);
     setIsResetOpen(false);
     triggerHaptic();
   }
@@ -770,10 +1190,11 @@ export default function GameScreen() {
       WAREHOUSE_ORDER.some(
         (player) =>
           warehouses[player] >= 10 &&
-          getFillableBoxesForPlayer(player).includes(box),
+          getFillableForPlayer(player).includes(box),
       );
     const isAuctionSelectable =
-      phase === 'round-auction' && auctionBoxes.includes(box);
+      phase === 'round-auction' &&
+      auctionItems.some((item) => item.box === box);
     const canInteract =
       phase === 'round1' || phase === 'round-play'
         ? pendingBox !== null
@@ -791,7 +1212,7 @@ export default function GameScreen() {
         ownerName={playerNames[boxOwners[box]] || boxOwners[box]}
         activePlayer={activePlayer}
         pendingBox={pendingBox}
-        flashBox={flashBox}
+        flashTone={flashState?.box === box ? flashState.tone : null}
         canInteract={canInteract}
         isSetupSelectable={isSetupSelectable}
         isAuctionSelectable={isAuctionSelectable}
@@ -805,8 +1226,7 @@ export default function GameScreen() {
     phase === 'round-setup' &&
     WAREHOUSE_ORDER.some(
       (player) =>
-        warehouses[player] >= 10 &&
-        getFillableBoxesForPlayer(player).length > 0,
+        warehouses[player] >= 10 && getFillableForPlayer(player).length > 0,
     );
 
   if (!hasStarted) {
@@ -920,9 +1340,53 @@ export default function GameScreen() {
         testID="game-screen"
       >
         <View style={styles.topLine}>
-          <Text style={[styles.title, { color: colors.foreground }]}>
-            المبايعة
-          </Text>
+          <View style={styles.topSideSlot} />
+          <View style={styles.topTitleGroup}>
+            <Text style={[styles.title, { color: colors.foreground }]}>
+              المبايعة
+            </Text>
+            <View
+              style={[
+                styles.roundBadge,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.tileBorder,
+                },
+              ]}
+              testID="round-badge"
+            >
+              <Text
+                style={[styles.roundBadgeText, { color: colors.primary }]}
+              >
+                الجولة {roundNumber}
+              </Text>
+            </View>
+          </View>
+          <View style={styles.topSideSlot}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={isMuted ? 'تشغيل الصوت' : 'كتم الصوت'}
+              onPress={() => {
+                setIsMuted((current) => !current);
+                triggerHaptic();
+              }}
+              style={({ pressed }) => [
+                styles.muteButton,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.tileBorder,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+              testID="toggle-sound"
+            >
+              <Feather
+                name={isMuted ? 'volume-x' : 'volume-2'}
+                size={20}
+                color={isMuted ? colors.mutedForeground : colors.primary}
+              />
+            </Pressable>
+          </View>
         </View>
 
         <View style={styles.board}>
@@ -1001,8 +1465,8 @@ export default function GameScreen() {
                 { color: colors.mutedForeground, textAlign: 'center' },
               ]}
             >
-              الجولة {roundNumber}: اختر الخانات التي تريد ملأها؛ كل خانة تحتاج
-              10 حبات. املأ كل ما تسمح به حبات مستودعك.
+              الجولة {roundNumber}: املأ خاناتك أولًا (10 حبات لكل خانة)، ثم
+              استرجع أقدم خانة خسرتها إن تبقّى لديك رصيد.
             </Text>
             <Pressable
               accessibilityRole="button"
@@ -1036,9 +1500,9 @@ export default function GameScreen() {
             ]}
             testID="round-auction"
           >
-            اضغط على كل خانة فارغة لإتمام المبايعة
+            اضغط على كل خانة مميزة لإتمام التقسيم أو المبايعة
           </Text>
-        ) : phase === 'round-play' ? (
+        ) : phase === 'round-play' || phase === 'round1' ? (
           <Text
             style={[
               styles.gameNotice,
@@ -1046,7 +1510,7 @@ export default function GameScreen() {
             ]}
             testID="round-turn"
           >
-            الجولة {roundNumber} · دور {playerNames[activePlayer]}
+            دور {playerNames[activePlayer]}
           </Text>
         ) : phase === 'winner' && winner ? (
           <View
@@ -1090,6 +1554,9 @@ export default function GameScreen() {
               name={playerNames[player]}
               score={warehouses[player]}
               activePlayer={activePlayer}
+              pulseToken={
+                warehousePulse?.player === player ? warehousePulse.token : null
+              }
             />
           ))}
         </View>
@@ -1113,10 +1580,84 @@ export default function GameScreen() {
         </Pressable>
       </ScrollView>
 
+      {centerBanner ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="إغلاق اللافتة"
+          onPress={dismissBannerNow}
+          style={styles.bannerOverlay}
+          testID={
+            centerBanner.kind === 'capture' ? 'capture-banner' : 'turn-banner'
+          }
+        >
+          <View
+            style={[
+              styles.bannerCard,
+              {
+                backgroundColor: colors.card,
+                borderColor: getPlayerColor(centerBanner.player, colors),
+              },
+            ]}
+          >
+            {centerBanner.kind === 'capture' ? (
+              <>
+                <Text
+                  style={[
+                    styles.bannerTitle,
+                    { color: colors.foreground },
+                  ]}
+                >
+                  {centerBanner.counts.length === 1
+                    ? `حصل ${centerBanner.playerName} على ${centerBanner.total}`
+                    : `حصل ${centerBanner.playerName} على`}
+                </Text>
+                {centerBanner.counts.length > 1 ? (
+                  <Text
+                    style={[
+                      styles.bannerEquation,
+                      { color: getPlayerColor(centerBanner.player, colors) },
+                    ]}
+                  >
+                    {`${centerBanner.counts.join(' + ')} = ${centerBanner.total}`}
+                  </Text>
+                ) : null}
+                <Text
+                  style={[
+                    styles.bannerHint,
+                    { color: colors.mutedForeground },
+                  ]}
+                >
+                  اضغط للمتابعة فورًا
+                </Text>
+              </>
+            ) : (
+              <>
+                <Text
+                  style={[
+                    styles.bannerTurnTitle,
+                    { color: getPlayerColor(centerBanner.player, colors) },
+                  ]}
+                >
+                  دور {centerBanner.playerName}
+                </Text>
+                <Text
+                  style={[
+                    styles.bannerHint,
+                    { color: colors.mutedForeground },
+                  ]}
+                >
+                  اضغط للبدء فورًا
+                </Text>
+              </>
+            )}
+          </View>
+        </Pressable>
+      ) : null}
+
       <Modal
         animationType="fade"
         transparent
-        visible={purchaseTarget !== null}
+        visible={activeAuctionItem !== null}
         onRequestClose={cancelPurchase}
       >
         <View
@@ -1128,24 +1669,76 @@ export default function GameScreen() {
               { backgroundColor: colors.card, borderColor: colors.border },
             ]}
           >
-            <Text style={[styles.confirmTitle, { color: colors.foreground }]}>
-              مبايعة خانة فارغة
-            </Text>
-            {purchaseTarget && !purchaseBuyer ? (
+            {activeAuctionItem?.mode === 'free-split' ? (
               <>
+                <Text
+                  style={[styles.confirmTitle, { color: colors.foreground }]}
+                >
+                  تقسيم خانتين بالتساوي
+                </Text>
                 <Text
                   style={[
                     styles.confirmDescription,
                     { color: colors.mutedForeground },
                   ]}
                 >
-                  {`خانة ${
-                    playerNames[getPlayerForBox(purchaseTarget)]
-                  } أصبحت فارغة. من يشتريها؟`}
+                  {`فرغت خانتان لـ ${
+                    playerNames[activeAuctionItem.originalOwner]
+                  } معًا. من يأخذ هذه الخانة؟ ستذهب الخانة الثانية تلقائيًا للاعب الآخر دون دفع أي حبات.`}
                 </Text>
                 <View style={styles.confirmActions}>
                   {WAREHOUSE_ORDER.filter(
-                    (player) => player !== getPlayerForBox(purchaseTarget),
+                    (player) => player !== activeAuctionItem.originalOwner,
+                  ).map((player) => (
+                    <Pressable
+                      key={player}
+                      accessibilityRole="button"
+                      onPress={() => completeFreeSplit(activeAuctionItem, player)}
+                      style={({ pressed }) => [
+                        styles.confirmButton,
+                        {
+                          backgroundColor: colors.secondary,
+                          opacity: pressed ? 0.72 : 1,
+                        },
+                      ]}
+                      testID={`free-split-${player}`}
+                    >
+                      <Text
+                        style={[
+                          styles.phaseButtonText,
+                          { color: getPlayerColor(player, colors) },
+                        ]}
+                      >
+                        {playerNames[player]}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </>
+            ) : activeAuctionItem && !purchaseBuyer ? (
+              <>
+                <Text
+                  style={[styles.confirmTitle, { color: colors.foreground }]}
+                >
+                  مبايعة خانة فارغة
+                </Text>
+                <Text
+                  style={[
+                    styles.confirmDescription,
+                    { color: colors.mutedForeground },
+                  ]}
+                >
+                  {activeAuctionItem.reAuctionFromRound !== undefined
+                    ? `استرجع ${
+                        playerNames[activeAuctionItem.originalOwner]
+                      } إحدى خانتيه، لذا تُعرض هذه الخانة للمبايعة من جديد. من يشتريها؟`
+                    : `خانة ${
+                        playerNames[activeAuctionItem.originalOwner]
+                      } أصبحت فارغة. من يشتريها؟`}
+                </Text>
+                <View style={styles.confirmActions}>
+                  {WAREHOUSE_ORDER.filter(
+                    (player) => player !== activeAuctionItem.originalOwner,
                   ).map((player) => (
                     <Pressable
                       key={player}
@@ -1172,8 +1765,13 @@ export default function GameScreen() {
                   ))}
                 </View>
               </>
-            ) : purchaseBuyer && purchaseTarget ? (
+            ) : activeAuctionItem && purchaseBuyer ? (
               <>
+                <Text
+                  style={[styles.confirmTitle, { color: colors.foreground }]}
+                >
+                  مبايعة خانة فارغة
+                </Text>
                 <Text
                   style={[
                     styles.confirmDescription,
@@ -1184,7 +1782,7 @@ export default function GameScreen() {
                     playerNames[
                       WAREHOUSE_ORDER.find(
                         (player) =>
-                          player !== getPlayerForBox(purchaseTarget) &&
+                          player !== activeAuctionItem.originalOwner &&
                           player !== purchaseBuyer,
                       ) ?? purchaseBuyer
                     ]
@@ -1392,27 +1990,57 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 520,
     flexGrow: 1,
-    paddingHorizontal: 20,
+    paddingHorizontal: 16,
     paddingBottom: 10,
   },
   topLine: {
-    minHeight: 64,
-    justifyContent: 'center',
+    minHeight: 72,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  topSideSlot: {
+    width: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  topTitleGroup: {
+    alignItems: 'center',
+    gap: 2,
   },
   title: {
     fontFamily: 'Amiri_700Bold',
-    fontSize: 36,
+    fontSize: 34,
     fontWeight: '700',
-    lineHeight: 50,
+    lineHeight: 44,
     textAlign: 'center',
+  },
+  roundBadge: {
+    paddingHorizontal: 12,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  roundBadgeText: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 13,
+    fontWeight: '700',
+    lineHeight: 19,
+  },
+  muteButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   board: {
     flex: 1,
     minHeight: 360,
     justifyContent: 'space-between',
     paddingTop: 8,
-    paddingBottom: 20,
+    paddingBottom: 16,
   },
   topPlayer: {
     alignItems: 'center',
@@ -1420,7 +2048,7 @@ const styles = StyleSheet.create({
   },
   topBoxes: {
     flexDirection: 'row',
-    gap: 9,
+    gap: 8,
   },
   boardPlayerName: {
     fontFamily: 'Amiri_700Bold',
@@ -1429,52 +2057,57 @@ const styles = StyleSheet.create({
   },
   topPlayerName: {
     maxWidth: 230,
-    fontSize: 24,
-    lineHeight: 34,
+    fontSize: 23,
+    lineHeight: 32,
   },
   sidePlayerName: {
-    maxWidth: 78,
-    fontSize: 18,
-    lineHeight: 25,
+    maxWidth: 68,
+    fontSize: 17,
+    lineHeight: 24,
   },
   sidePlayers: {
     flex: 1,
-    minHeight: 238,
+    minHeight: 240,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: 20,
+    marginTop: 18,
   },
   sidePlayer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 6,
   },
   verticalBoxes: {
     flexDirection: 'column',
     gap: 8,
   },
   scoreBox: {
-    width: 65,
-    height: 65,
+    width: 72,
+    height: 72,
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  ownerDot: {
-    position: 'absolute',
-    width: 8,
-    height: 8,
-    right: 7,
-    bottom: 7,
-    borderRadius: 4,
+    paddingHorizontal: 4,
   },
   score: {
     fontFamily: 'Amiri_700Bold',
     fontSize: 28,
     fontWeight: '700',
-    lineHeight: 38,
+    lineHeight: 36,
     fontVariant: ['tabular-nums'],
+  },
+  scoreWithOwner: {
+    fontSize: 22,
+    lineHeight: 26,
+  },
+  boxOwnerName: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 16,
+    textAlign: 'center',
+    maxWidth: '100%',
   },
   gameNotice: {
     fontFamily: 'Amiri_400Regular',
@@ -1578,6 +2211,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 4,
+    overflow: 'visible',
+  },
+  plusOneBadge: {
+    position: 'absolute',
+    top: -10,
+    right: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: 999,
+    zIndex: 5,
+  },
+  plusOneText: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 13,
+    fontWeight: '700',
+    lineHeight: 17,
   },
   warehousePlayer: {
     fontFamily: 'Amiri_700Bold',
@@ -1599,6 +2248,56 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  bannerOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(8, 10, 8, 0.56)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    zIndex: 50,
+  },
+  bannerCard: {
+    width: '100%',
+    maxWidth: 330,
+    borderWidth: 2,
+    borderRadius: 22,
+    paddingHorizontal: 22,
+    paddingVertical: 20,
+    alignItems: 'center',
+    gap: 6,
+  },
+  bannerTitle: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 24,
+    fontWeight: '700',
+    lineHeight: 34,
+    textAlign: 'center',
+  },
+  bannerEquation: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 30,
+    fontWeight: '700',
+    lineHeight: 40,
+    textAlign: 'center',
+    fontVariant: ['tabular-nums'],
+  },
+  bannerTurnTitle: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 28,
+    fontWeight: '700',
+    lineHeight: 40,
+    textAlign: 'center',
+  },
+  bannerHint: {
+    fontFamily: 'Amiri_400Regular',
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: 4,
   },
   modalBackdrop: {
     flex: 1,
@@ -1627,6 +2326,7 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '700',
     lineHeight: 30,
+    textAlign: 'center',
   },
   confirmDescription: {
     fontFamily: 'Amiri_400Regular',

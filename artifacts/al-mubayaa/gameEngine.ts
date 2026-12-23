@@ -15,7 +15,21 @@ export type PlayerId = 'A' | 'B' | 'C';
 export type Board = Record<BoxId, number>;
 export type Warehouses = Record<PlayerId, number>;
 export type BoxOwners = Record<BoxId, PlayerId>;
-export type BoxLossHistory = Record<PlayerId, BoxId[]>;
+
+export type LostBoxEntry = {
+  box: BoxId;
+  lostInRound: number;
+  acquisition: 'paid' | 'free-split';
+};
+
+export type BoxLossHistory = Record<PlayerId, LostBoxEntry[]>;
+
+export type AuctionItem = {
+  box: BoxId;
+  mode: 'paid' | 'free-split';
+  originalOwner: PlayerId;
+  reAuctionFromRound?: number;
+};
 
 export const PLAYER_ORDER: PlayerId[] = ['A', 'B', 'C'];
 
@@ -26,10 +40,12 @@ export const PLAYER_BOXES: Record<PlayerId, readonly BoxId[]> = {
 };
 
 export type MoveAction = {
+  kind: 'pickup' | 'drop' | 'capture';
   box: BoxId;
   seeds: number;
   warehouseSeeds?: number;
   warehousePlayer?: PlayerId;
+  isFinalDrop?: boolean;
 };
 
 export type MoveSimulation = {
@@ -38,6 +54,8 @@ export type MoveSimulation = {
   warehouses: Warehouses;
   result: 'captured' | 'pending' | 'invalid';
   pendingBox: BoxId | null;
+  lastBox: BoxId | null;
+  capturedCounts: number[];
 };
 
 export function createInitialBoard(): Board {
@@ -110,6 +128,143 @@ export function findWinner(warehouses: Warehouses): PlayerId | null {
   );
 }
 
+/**
+ * Returns the boxes that a player is allowed to fill next during round setup.
+ *
+ * Rules:
+ * 1. The player must fill their currently-owned empty boxes first.
+ * 2. Once all currently-owned boxes are filled, if they have lost boxes, they
+ *    must reclaim from the earliest round in which they lost a box.
+ * 3. If two boxes were lost together in the same earliest round, both are
+ *    returned so the player can choose which one to reclaim.
+ */
+export function getFillableBoxesForPlayer(
+  player: PlayerId,
+  board: Board,
+  boxOwners: BoxOwners,
+  purchasedBoxes: readonly BoxId[],
+  boxLossHistory: BoxLossHistory,
+  playersWithoutBoxesAtRoundStart: readonly PlayerId[],
+): BoxId[] {
+  const homeBoxes = PLAYER_BOXES[player];
+  const currentEmptyBoxes = homeBoxes.filter(
+    (box) =>
+      boxOwners[box] === player &&
+      board[box] === 0 &&
+      !purchasedBoxes.includes(box),
+  );
+
+  if (currentEmptyBoxes.length > 0) {
+    return currentEmptyBoxes;
+  }
+
+  const filledHomeBoxes = homeBoxes.filter(
+    (box) => boxOwners[box] === player && board[box] > 0,
+  ).length;
+
+  if (
+    playersWithoutBoxesAtRoundStart.includes(player) &&
+    filledHomeBoxes > 0
+  ) {
+    return [];
+  }
+
+  const reclaimableEntries = boxLossHistory[player].filter(
+    (entry) =>
+      homeBoxes.includes(entry.box) &&
+      boxOwners[entry.box] !== player &&
+      board[entry.box] === 0,
+  );
+
+  if (reclaimableEntries.length === 0) {
+    return [];
+  }
+
+  const earliestRound = Math.min(
+    ...reclaimableEntries.map((entry) => entry.lostInRound),
+  );
+
+  return reclaimableEntries
+    .filter((entry) => entry.lostInRound === earliestRound)
+    .map((entry) => entry.box);
+}
+
+/**
+ * Computes the list of auction / free-split items at the end of round setup.
+ *
+ * Rules:
+ * 1. Newly empty boxes owned by their original player:
+ *    - If an owner has exactly 2 newly empty boxes, both are split equally
+ *      between the other two players with no payment ('free-split').
+ *    - Otherwise, each newly empty box goes to paid auction ('paid').
+ * 2. Previously 'free-split' boxes:
+ *    - If one of a pair was reclaimed in setup, leaving a single 'free-split'
+ *      box from that round, that remaining box must now be auctioned ('paid')
+ *      since neither opponent paid for it originally.
+ */
+export function computeAuctionItems(
+  board: Board,
+  boxOwners: BoxOwners,
+  purchasedBoxes: readonly BoxId[],
+  boxLossHistory: BoxLossHistory,
+): AuctionItem[] {
+  const items: AuctionItem[] = [];
+
+  for (const owner of PLAYER_ORDER) {
+    const newlyEmpty = PLAYER_BOXES[owner].filter(
+      (box) =>
+        board[box] === 0 &&
+        boxOwners[box] === owner &&
+        !purchasedBoxes.includes(box),
+    );
+
+    if (newlyEmpty.length === 2) {
+      for (const box of newlyEmpty) {
+        items.push({
+          box,
+          mode: 'free-split',
+          originalOwner: owner,
+        });
+      }
+    } else {
+      for (const box of newlyEmpty) {
+        items.push({
+          box,
+          mode: 'paid',
+          originalOwner: owner,
+        });
+      }
+    }
+
+    // Check for orphaned free-split boxes whose sibling was reclaimed.
+    const freeSplitsByRound = new Map<number, LostBoxEntry[]>();
+    for (const entry of boxLossHistory[owner]) {
+      if (
+        entry.acquisition === 'free-split' &&
+        boxOwners[entry.box] !== owner &&
+        board[entry.box] === 0
+      ) {
+        const list = freeSplitsByRound.get(entry.lostInRound) ?? [];
+        list.push(entry);
+        freeSplitsByRound.set(entry.lostInRound, list);
+      }
+    }
+
+    for (const [lostRound, entries] of freeSplitsByRound.entries()) {
+      if (entries.length === 1) {
+        items.push({
+          box: entries[0].box,
+          mode: 'paid',
+          originalOwner: owner,
+          reAuctionFromRound: lostRound,
+        });
+      }
+    }
+  }
+
+  return items;
+}
+
 function isCapturableEven(count: number): boolean {
   return count >= 2 && count <= 10 && count % 2 === 0;
 }
@@ -160,6 +315,8 @@ export function simulateMove(
       warehouses: { ...startingWarehouses },
       result: 'invalid',
       pendingBox: null,
+      lastBox: null,
+      capturedCounts: [],
     };
   }
 
@@ -169,13 +326,18 @@ export function simulateMove(
 
   const seedsInHand = board[selectedBox];
   board[selectedBox] = 0;
-  actions.push({ box: selectedBox, seeds: -seedsInHand });
+  actions.push({ kind: 'pickup', box: selectedBox, seeds: -seedsInHand });
 
   let lastBox = selectedBox;
   for (let seed = 0; seed < seedsInHand; seed += 1) {
     lastBox = nextBox(lastBox);
     board[lastBox] += 1;
-    actions.push({ box: lastBox, seeds: 1 });
+    actions.push({
+      kind: 'drop',
+      box: lastBox,
+      seeds: 1,
+      isFinalDrop: seed === seedsInHand - 1,
+    });
   }
 
   const captured = resolveCapture(board, lastBox);
@@ -184,9 +346,11 @@ export function simulateMove(
       board[item.box] = 0;
       warehouses[player] += item.seeds;
       actions.push({
+        kind: 'capture',
         box: item.box,
         seeds: -item.seeds,
         warehouseSeeds: item.seeds,
+        warehousePlayer: player,
       });
     }
 
@@ -196,10 +360,20 @@ export function simulateMove(
       warehouses,
       result: 'captured',
       pendingBox: null,
+      lastBox,
+      capturedCounts: captured.map((item) => item.seeds),
     };
   }
 
-  return { actions, board, warehouses, result: 'pending', pendingBox: lastBox };
+  return {
+    actions,
+    board,
+    warehouses,
+    result: 'pending',
+    pendingBox: lastBox,
+    lastBox,
+    capturedCounts: [],
+  };
 }
 
 export function simulateRoundTwoMove(
@@ -217,6 +391,8 @@ export function simulateRoundTwoMove(
       warehouses: { ...startingWarehouses },
       result: 'invalid',
       pendingBox: null,
+      lastBox: null,
+      capturedCounts: [],
     };
   }
 
@@ -226,26 +402,29 @@ export function simulateRoundTwoMove(
   const actions: MoveAction[] = [];
   const seedsInHand = board[selectedBox];
   board[selectedBox] = 0;
-  actions.push({ box: selectedBox, seeds: -seedsInHand });
+  actions.push({ kind: 'pickup', box: selectedBox, seeds: -seedsInHand });
 
   let lastBox = selectedBox;
   for (let seed = 0; seed < seedsInHand; seed += 1) {
     lastBox = nextBox(lastBox);
+    const isFinalDrop = seed === seedsInHand - 1;
 
     if (purchased.has(lastBox)) {
       const owner = owners[lastBox];
       warehouses[owner] += 1;
       actions.push({
+        kind: 'drop',
         box: lastBox,
         seeds: 0,
         warehouseSeeds: 1,
         warehousePlayer: owner,
+        isFinalDrop,
       });
       continue;
     }
 
     board[lastBox] += 1;
-    actions.push({ box: lastBox, seeds: 1 });
+    actions.push({ kind: 'drop', box: lastBox, seeds: 1, isFinalDrop });
   }
 
   // A seed sent directly from the purchased box to its owner's warehouse
@@ -257,6 +436,8 @@ export function simulateRoundTwoMove(
       warehouses,
       result: 'captured',
       pendingBox: null,
+      lastBox,
+      capturedCounts: [],
     };
   }
 
@@ -266,6 +447,7 @@ export function simulateRoundTwoMove(
       board[item.box] = 0;
       warehouses[player] += item.seeds;
       actions.push({
+        kind: 'capture',
         box: item.box,
         seeds: -item.seeds,
         warehouseSeeds: item.seeds,
@@ -279,10 +461,20 @@ export function simulateRoundTwoMove(
       warehouses,
       result: 'captured',
       pendingBox: null,
+      lastBox,
+      capturedCounts: captured.map((item) => item.seeds),
     };
   }
 
-  return { actions, board, warehouses, result: 'pending', pendingBox: lastBox };
+  return {
+    actions,
+    board,
+    warehouses,
+    result: 'pending',
+    pendingBox: lastBox,
+    lastBox,
+    capturedCounts: [],
+  };
 }
 
 export function nextPlayerWithSeeds(
