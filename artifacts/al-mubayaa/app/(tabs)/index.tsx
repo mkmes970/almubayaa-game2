@@ -20,6 +20,8 @@ import {
   BOX_ORDER,
   PLAYER_BOXES,
   addEliminationBeads,
+  completeFreeSplit as createFreeSplitState,
+  completePaidPurchase as createPaidPurchaseState,
   computeAuctionItems,
   createEmptyBoard,
   createEmptyBoxLossHistory,
@@ -31,6 +33,7 @@ import {
   getFillableBoxesForPlayer,
   getRoundStarter,
   nextPlayerWithSeeds,
+  reclaimBoxDuringSetup,
   simulateMove,
   simulateRoundTwoMove,
 } from '@/gameEngine';
@@ -141,12 +144,14 @@ type ScoreBoxProps = {
   ownerName: string;
   activePlayer: PlayerId;
   pendingBox: BoxId | null;
+  selectedForPlay: boolean;
   flashTone: FlashTone | null;
   canInteract: boolean;
   isSetupSelectable: boolean;
   isAuctionSelectable: boolean;
   isAnimating: boolean;
   onPress: (box: BoxId) => void;
+  onPreviewPress: (box: BoxId) => void;
 };
 
 function ScoreBox({
@@ -157,12 +162,14 @@ function ScoreBox({
   ownerName,
   activePlayer,
   pendingBox,
+  selectedForPlay,
   flashTone,
   canInteract,
   isSetupSelectable,
   isAuctionSelectable,
   isAnimating,
   onPress,
+  onPreviewPress,
 }: ScoreBoxProps) {
   const colors = useColors();
   const blinkOpacity = useRef(new Animated.Value(1)).current;
@@ -175,6 +182,7 @@ function ScoreBox({
   const isHighlighted =
     isActivePlayer ||
     isBlinking ||
+    selectedForPlay ||
     isFlashing ||
     isSetupSelectable ||
     isAuctionSelectable;
@@ -212,92 +220,121 @@ function ScoreBox({
   const ownerColor = getPlayerColor(owner, colors);
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`${score} حبات، الملكية للاعب ${ownerName}`}
-      accessibilityState={{ disabled }}
-      disabled={disabled}
-      onPress={() => onPress(box)}
-      style={({ pressed }) => [
-        styles.scoreBox,
-        {
-          backgroundColor: isFlashingBlue
-            ? colors.flashBlue
-            : isFlashingRed
-              ? colors.flashRed
-              : isBlinking
-                ? colors.accent
-                : isAuctionSelectable || isSetupSelectable
-                  ? colors.accent
-                  : colors.tile,
-          borderColor: isFlashingBlue
-            ? colors.flashBlue
-            : isFlashingRed
-              ? colors.flashRed
-              : isOwnedByAnotherPlayer
-                ? ownerColor
-                : isHighlighted
-                  ? colors.primary
-                  : colors.tileBorder,
-          borderWidth:
-            isFlashing || isBlinking || isOwnedByAnotherPlayer
-              ? 2.5
-              : isActivePlayer
-                ? 1.5
-                : 1,
-          opacity: isFlashing
-            ? 1
-            : isHighlighted
-              ? pressed
-                ? 0.76
-                : 1
-              : isOwnedByAnotherPlayer
-                ? 0.72
-                : 0.42,
-        },
+    <View
+      style={[
+        styles.scoreBoxWrap,
+        selectedForPlay ? styles.scoreBoxWrapSelected : null,
       ]}
-      testID={isBlinking ? `box-${box}-pending` : `box-${box}`}
     >
-      <Animated.Text
-        style={[
-          styles.score,
-          isOwnedByAnotherPlayer && styles.scoreWithOwner,
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${score} حبات، الملكية للاعب ${ownerName}`}
+        accessibilityState={{ disabled }}
+        disabled={disabled}
+        onPress={() => onPress(box)}
+        style={({ pressed }) => [
+          styles.scoreBox,
           {
-            color: isFlashingBlue
-              ? colors.flashBlueForeground
+            backgroundColor: isFlashingBlue
+              ? colors.flashBlue
               : isFlashingRed
-                ? colors.flashRedForeground
-                : isHighlighted
-                  ? colors.foreground
-                  : colors.mutedForeground,
-            opacity: blinkOpacity,
+                ? colors.flashRed
+                : isBlinking
+                  ? colors.accent
+                  : isAuctionSelectable || isSetupSelectable
+                    ? colors.accent
+                    : colors.tile,
+            borderColor: isFlashingBlue
+              ? colors.flashBlue
+              : isFlashingRed
+                ? colors.flashRed
+                : isOwnedByAnotherPlayer
+                  ? ownerColor
+                  : isHighlighted
+                    ? colors.primary
+                    : colors.tileBorder,
+            borderWidth:
+              isFlashing || isBlinking || isOwnedByAnotherPlayer
+                ? 2.5
+                : isActivePlayer
+                  ? 1.5
+                  : 1,
+            opacity: isFlashing
+              ? 1
+              : isHighlighted
+                ? pressed
+                  ? 0.76
+                  : 1
+                : isOwnedByAnotherPlayer
+                  ? 0.72
+                  : 0.42,
           },
         ]}
-        testID={isBlinking ? 'pending-seed-count' : undefined}
+        testID={isBlinking ? `box-${box}-pending` : `box-${box}`}
       >
-        {score}
-      </Animated.Text>
-      {isOwnedByAnotherPlayer ? (
-        <Text
+        <Animated.Text
           style={[
-            styles.boxOwnerName,
+            styles.score,
+            isOwnedByAnotherPlayer && styles.scoreWithOwner,
             {
-              color: isFlashing
-                ? isFlashingBlue
-                  ? colors.flashBlueForeground
-                  : colors.flashRedForeground
-                : ownerColor,
+              color: isFlashingBlue
+                ? colors.flashBlueForeground
+                : isFlashingRed
+                  ? colors.flashRedForeground
+                  : isHighlighted
+                    ? colors.foreground
+                    : colors.mutedForeground,
+              opacity: blinkOpacity,
             },
           ]}
-          numberOfLines={1}
-          adjustsFontSizeToFit
-          minimumFontScale={0.62}
-          testID={`box-${box}-owner`}
+          testID={isBlinking ? 'pending-seed-count' : undefined}
         >
-          {ownerName}
-        </Text>
+          {score}
+        </Animated.Text>
+        {isOwnedByAnotherPlayer ? (
+          <Text
+            style={[
+              styles.boxOwnerName,
+              {
+                color: isFlashing
+                  ? isFlashingBlue
+                    ? colors.flashBlueForeground
+                    : colors.flashRedForeground
+                  : ownerColor,
+              },
+            ]}
+            numberOfLines={1}
+            adjustsFontSizeToFit
+            minimumFontScale={0.62}
+            testID={`box-${box}-owner`}
+          >
+            {ownerName}
+          </Text>
+        ) : null}
+      </Pressable>
+      {selectedForPlay ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`معاينة حصاد الخانة التي اختارها ${ownerName}`}
+          onPress={() => onPreviewPress(box)}
+          style={[
+            styles.boxPlayBadge,
+            { backgroundColor: colors.primary, borderColor: colors.card },
+          ]}
+          testID={`box-${box}-preview-play`}
+        >
+          <Text style={styles.boxPlayFlag}>🚩</Text>
+          <Text
+            style={[
+              styles.boxPlayText,
+              { color: colors.primaryForeground },
+            ]}
+          >
+            العب
+          </Text>
+        </Pressable>
       ) : null}
-    </Pressable>
+    </View>
   );
 }
 
@@ -450,6 +487,13 @@ function isBoardEmpty(board: Board): boolean {
   return BOX_ORDER.every((box) => board[box] === 0);
 }
 
+function formatPreviewYield(seeds: number): string {
+  if (seeds === 1) return 'حرتوشة واحدة';
+  if (seeds === 2) return 'حبتان';
+  if (seeds >= 3 && seeds <= 10) return `${seeds} حبات`;
+  return `${seeds} حبة`;
+}
+
 export default function GameScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
@@ -461,6 +505,14 @@ export default function GameScreen() {
   const [activePlayer, setActivePlayer] = useState<PlayerId>('A');
   const [roundNumber, setRoundNumber] = useState(1);
   const [pendingBox, setPendingBox] = useState<BoxId | null>(null);
+  const [selectedBoxForPlay, setSelectedBoxForPlay] =
+    useState<BoxId | null>(null);
+  const [movePreview, setMovePreview] = useState<{
+    box: BoxId;
+    player: PlayerId;
+    expectedSeeds: number;
+    continuesTurn: boolean;
+  } | null>(null);
   const [flashState, setFlashState] = useState<FlashState>(null);
   const [isAnimating, setIsAnimating] = useState(false);
   const [phase, setPhase] = useState<GamePhase>('round1');
@@ -841,20 +893,16 @@ export default function GameScreen() {
 
       triggerHaptic();
       playDropSound(isMutedRef.current);
-      setBoard((current) => ({ ...current, [box]: 10 }));
-      setWarehouses((current) => ({
-        ...current,
-        [player]: current[player] - 10,
-      }));
-      setBoxOwners((current) => ({ ...current, [box]: player }));
-      setPurchasedBoxes((current) =>
-        current.filter((purchased) => purchased !== box),
+      const reclaimed = reclaimBoxDuringSetup(
+        { board, boxOwners, warehouses, purchasedBoxes, boxLossHistory },
+        box,
+        player,
       );
-      setBoxLossHistory((current) => ({
-        A: current.A.filter((entry) => entry.box !== box),
-        B: current.B.filter((entry) => entry.box !== box),
-        C: current.C.filter((entry) => entry.box !== box),
-      }));
+      setBoard(reclaimed.board);
+      setWarehouses(reclaimed.warehouses);
+      setBoxOwners(reclaimed.boxOwners);
+      setPurchasedBoxes(reclaimed.purchasedBoxes);
+      setBoxLossHistory(reclaimed.boxLossHistory);
       return;
     }
 
@@ -883,24 +931,67 @@ export default function GameScreen() {
     }
 
     triggerHaptic();
+    setSelectedBoxForPlay(box);
+    setMovePreview(null);
     setGameNotice(null);
     setCenterBanner(null);
+  }
 
-    const simulation =
-      phase === 'round1'
-        ? simulateMove(board, warehouses, box, activePlayer)
-        : simulateRoundTwoMove(
-            board,
-            warehouses,
-            box,
-            activePlayer,
-            boxOwners,
-            purchasedBoxes,
-          );
+  function getMoveSimulation(box: BoxId) {
+    if (phase === 'round1') {
+      return simulateMove(board, warehouses, box, activePlayer);
+    }
+    if (phase === 'round-play') {
+      return simulateRoundTwoMove(
+        board,
+        warehouses,
+        box,
+        activePlayer,
+        boxOwners,
+        purchasedBoxes,
+      );
+    }
+    return null;
+  }
+
+  function handlePreviewPress(box: BoxId) {
+    if (selectedBoxForPlay !== box) return;
+    const simulation = getMoveSimulation(box);
+    if (!simulation || simulation.result === 'invalid') return;
+
+    setMovePreview({
+      box,
+      player: activePlayer,
+      expectedSeeds: Math.max(
+        0,
+        simulation.warehouses[activePlayer] - warehouses[activePlayer],
+      ),
+      continuesTurn: simulation.result === 'pending',
+    });
+    triggerHaptic();
+  }
+
+  function startPreviewedMove() {
+    if (!movePreview) return;
+    const { box } = movePreview;
+    setMovePreview(null);
+    setSelectedBoxForPlay(null);
+    executeMove(box);
+  }
+
+  function executeMove(box: BoxId) {
+    if (isAnimatingRef.current || (phase !== 'round1' && phase !== 'round-play')) {
+      return;
+    }
+    const simulation = getMoveSimulation(box);
+    if (!simulation) return;
     if (simulation.result === 'invalid' && simulation.actions.length === 0) {
       return;
     }
+    const moveSimulation = simulation;
 
+    setSelectedBoxForPlay(null);
+    setMovePreview(null);
     setPendingBox(null);
     setFlashState(null);
     const token = animationTokenRef.current + 1;
@@ -911,29 +1002,29 @@ export default function GameScreen() {
     let actionIndex = 0;
     let playedCaptureSound = false;
     const stepDelay =
-      simulation.actions.length > 30
+      moveSimulation.actions.length > 30
         ? FAST_ANIMATION_STEP_MS
         : ANIMATION_STEP_MS;
 
     function animateNextAction() {
       if (token !== animationTokenRef.current) return;
 
-      if (actionIndex >= simulation.actions.length) {
-        setBoard(simulation.board);
-        setWarehouses(simulation.warehouses);
+      if (actionIndex >= moveSimulation.actions.length) {
+        setBoard(moveSimulation.board);
+        setWarehouses(moveSimulation.warehouses);
         finishTurn(
           activePlayer,
-          simulation.board,
-          simulation.warehouses,
-          simulation.result,
-          simulation.pendingBox,
-          simulation.capturedCounts,
+          moveSimulation.board,
+          moveSimulation.warehouses,
+          moveSimulation.result,
+          moveSimulation.pendingBox,
+          moveSimulation.capturedCounts,
         );
         animationTimerRef.current = null;
         return;
       }
 
-      const action = simulation.actions[actionIndex];
+      const action = moveSimulation.actions[actionIndex];
       actionIndex += 1;
       const isFirstCapture = action.kind === 'capture' && !playedCaptureSound;
       if (isFirstCapture) playedCaptureSound = true;
@@ -962,6 +1053,8 @@ export default function GameScreen() {
     setAuctionItems([]);
     setActiveAuctionItem(null);
     setPendingBox(null);
+    setSelectedBoxForPlay(null);
+    setMovePreview(null);
     setCenterBanner(null);
     setGameNotice(null);
     setPhase('round-setup');
@@ -1018,63 +1111,26 @@ export default function GameScreen() {
   }
 
   function completeFreeSplit(item: AuctionItem, chosenPlayer: PlayerId) {
-    const { originalOwner } = item;
-    const otherOpponent = WAREHOUSE_ORDER.find(
-      (player) => player !== originalOwner && player !== chosenPlayer,
+    const updated = createFreeSplitState(
+      { boxOwners, warehouses, purchasedBoxes, boxLossHistory, auctionItems },
+      item,
+      chosenPlayer,
+      roundNumber,
     );
-    if (!otherOpponent) return;
+    if (!updated) return;
 
-    const sibling = auctionItems.find(
-      (candidate) =>
-        candidate.box !== item.box &&
-        candidate.mode === 'free-split' &&
-        candidate.originalOwner === originalOwner,
-    );
-
-    const updatedOwners: BoxOwners = {
-      ...boxOwners,
-      [item.box]: chosenPlayer,
-      ...(sibling ? { [sibling.box]: otherOpponent } : {}),
-    };
-
-    const boxesAssigned = sibling ? [item.box, sibling.box] : [item.box];
-    const updatedPurchased = [...purchasedBoxes];
-    for (const assignedBox of boxesAssigned) {
-      if (!updatedPurchased.includes(assignedBox)) {
-        updatedPurchased.push(assignedBox);
-      }
-    }
-
-    const existingHistory = boxLossHistory[originalOwner].filter(
-      (entry) => !boxesAssigned.includes(entry.box),
-    );
-    const updatedLossHistory: BoxLossHistory = {
-      ...boxLossHistory,
-      [originalOwner]: [
-        ...existingHistory,
-        ...boxesAssigned.map((assignedBox) => ({
-          box: assignedBox,
-          lostInRound: roundNumber,
-          acquisition: 'free-split' as const,
-        })),
-      ],
-    };
-
-    const remainingItems = auctionItems.filter(
-      (candidate) => !boxesAssigned.includes(candidate.box),
-    );
-
-    setBoxOwners(updatedOwners);
-    setPurchasedBoxes(updatedPurchased);
-    setBoxLossHistory(updatedLossHistory);
-    setAuctionItems(remainingItems);
+    setBoxOwners(updated.boxOwners);
+    setWarehouses(updated.warehouses);
+    setPurchasedBoxes(updated.purchasedBoxes);
+    setBoxLossHistory(updated.boxLossHistory);
+    setAuctionItems(updated.auctionItems);
     setActiveAuctionItem(null);
     setPurchaseBuyer(null);
     setPurchaseAmount('');
     triggerHaptic();
 
-    if (remainingItems.length === 0) {
-      beginRoundPlay(board, updatedOwners, warehouses);
+    if (updated.auctionItems.length === 0) {
+      beginRoundPlay(board, updated.boxOwners, updated.warehouses);
     }
   }
 
@@ -1083,68 +1139,27 @@ export default function GameScreen() {
     const amount = Number(purchaseAmount);
     if (!Number.isSafeInteger(amount) || amount < 0) return;
 
-    const targetBox = activeAuctionItem.box;
-    const originalOwner = activeAuctionItem.originalOwner;
-    const seller = WAREHOUSE_ORDER.find(
-      (player) => player !== originalOwner && player !== purchaseBuyer,
+    const updated = createPaidPurchaseState(
+      { boxOwners, warehouses, purchasedBoxes, boxLossHistory, auctionItems },
+      activeAuctionItem,
+      purchaseBuyer,
+      amount,
+      roundNumber,
     );
-    if (!seller) return;
+    if (!updated) return;
 
-    const updatedWarehouses: Warehouses = {
-      ...warehouses,
-      [purchaseBuyer]: warehouses[purchaseBuyer] - amount,
-      [seller]: warehouses[seller] + amount,
-    };
-    const updatedOwners: BoxOwners = {
-      ...boxOwners,
-      [targetBox]: purchaseBuyer,
-    };
+    setWarehouses(updated.warehouses);
+    setBoxOwners(updated.boxOwners);
+    setBoxLossHistory(updated.boxLossHistory);
+    setPurchasedBoxes(updated.purchasedBoxes);
 
-    const existingEntry = boxLossHistory[originalOwner].find(
-      (entry) => entry.box === targetBox,
-    );
-    const lostRound =
-      activeAuctionItem.reAuctionFromRound ??
-      existingEntry?.lostInRound ??
-      roundNumber;
-
-    const updatedOwnerHistory = existingEntry
-      ? boxLossHistory[originalOwner].map((entry) =>
-          entry.box === targetBox
-            ? { ...entry, lostInRound: lostRound, acquisition: 'paid' as const }
-            : entry,
-        )
-      : [
-          ...boxLossHistory[originalOwner],
-          {
-            box: targetBox,
-            lostInRound: lostRound,
-            acquisition: 'paid' as const,
-          },
-        ];
-
-    const updatedLossHistory: BoxLossHistory = {
-      ...boxLossHistory,
-      [originalOwner]: updatedOwnerHistory,
-    };
-
-    setWarehouses(updatedWarehouses);
-    setBoxOwners(updatedOwners);
-    setBoxLossHistory(updatedLossHistory);
-    setPurchasedBoxes((current) =>
-      current.includes(targetBox) ? current : [...current, targetBox],
-    );
-
-    const remainingItems = auctionItems.filter(
-      (candidate) => candidate.box !== targetBox,
-    );
-    setAuctionItems(remainingItems);
+    setAuctionItems(updated.auctionItems);
     setActiveAuctionItem(null);
     setPurchaseBuyer(null);
     setPurchaseAmount('');
 
-    if (remainingItems.length === 0) {
-      beginRoundPlay(board, updatedOwners, updatedWarehouses);
+    if (updated.auctionItems.length === 0) {
+      beginRoundPlay(board, updated.boxOwners, updated.warehouses);
     }
     triggerHaptic();
   }
@@ -1167,6 +1182,8 @@ export default function GameScreen() {
     setActivePlayer('A');
     setRoundNumber(1);
     setPendingBox(null);
+    setSelectedBoxForPlay(null);
+    setMovePreview(null);
     setFlashState(null);
     setPhase('round1');
     setBoxOwners(createInitialBoxOwners());
@@ -1214,12 +1231,14 @@ export default function GameScreen() {
         ownerName={playerNames[boxOwners[box]] || boxOwners[box]}
         activePlayer={activePlayer}
         pendingBox={pendingBox}
+        selectedForPlay={selectedBoxForPlay === box}
         flashTone={flashState?.box === box ? flashState.tone : null}
         canInteract={canInteract}
         isSetupSelectable={isSetupSelectable}
         isAuctionSelectable={isAuctionSelectable}
         isAnimating={isAnimating}
         onPress={handleBoxPress}
+        onPreviewPress={handlePreviewPress}
       />
     );
   }
@@ -1919,6 +1938,102 @@ export default function GameScreen() {
       <Modal
         animationType="fade"
         transparent
+        visible={movePreview !== null}
+        onRequestClose={() => setMovePreview(null)}
+      >
+        <View
+          style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}
+        >
+          <View
+            style={[
+              styles.confirmCard,
+              styles.previewCard,
+              { backgroundColor: colors.card, borderColor: colors.border },
+            ]}
+          >
+            <View
+              style={[styles.confirmIcon, { backgroundColor: colors.accent }]}
+            >
+              <Text style={styles.previewFlag}>🚩</Text>
+            </View>
+            <Text style={[styles.confirmTitle, { color: colors.foreground }]}>
+              معاينة الحصاد
+            </Text>
+            <Text
+              style={[
+                styles.confirmDescription,
+                { color: colors.mutedForeground },
+              ]}
+            >
+              {`إذا لعب ${movePreview ? playerNames[movePreview.player] : ''} من الخانة المحددة، فالمتوقع أن يكسب:`}
+            </Text>
+            <Text
+              style={[styles.previewYield, { color: colors.primary }]}
+              testID="move-preview-yield"
+            >
+              {formatPreviewYield(movePreview?.expectedSeeds ?? 0)}
+            </Text>
+            {movePreview?.continuesTurn ? (
+              <Text
+                style={[
+                  styles.previewContinuation,
+                  { color: colors.mutedForeground },
+                ]}
+              >
+                هذه التوزيعة لا تنهي الدور؛ سيتابع اللاعب من الخانة الأخيرة.
+              </Text>
+            ) : null}
+            <View style={styles.confirmActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={startPreviewedMove}
+                style={({ pressed }) => [
+                  styles.confirmButton,
+                  {
+                    backgroundColor: colors.primary,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}
+                testID="start-previewed-move"
+              >
+                <Text
+                  style={[
+                    styles.confirmButtonText,
+                    { color: colors.primaryForeground },
+                  ]}
+                >
+                  ابدأ التوزيع
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setMovePreview(null)}
+                style={({ pressed }) => [
+                  styles.cancelButton,
+                  {
+                    backgroundColor: colors.secondary,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}
+                testID="change-previewed-box"
+              >
+                <Text
+                  style={[
+                    styles.cancelText,
+                    { color: colors.secondaryForeground },
+                  ]}
+                >
+                  اختيار خانة أخرى
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        animationType="fade"
+        transparent
         visible={isResetOpen}
         onRequestClose={() => setIsResetOpen(false)}
       >
@@ -2106,6 +2221,42 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 4,
+  },
+  scoreBoxWrap: {
+    width: 72,
+    height: 72,
+    position: 'relative',
+    overflow: 'visible',
+  },
+  scoreBoxWrapSelected: {
+    zIndex: 20,
+    elevation: 5,
+  },
+  boxPlayBadge: {
+    position: 'absolute',
+    top: -34,
+    left: -6,
+    right: -6,
+    minHeight: 30,
+    flexDirection: 'row-reverse',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    borderWidth: 1,
+    borderRadius: 999,
+    zIndex: 10,
+    elevation: 6,
+  },
+  boxPlayFlag: {
+    fontSize: 15,
+    lineHeight: 20,
+  },
+  boxPlayText: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 14,
+    fontWeight: '700',
+    lineHeight: 19,
   },
   score: {
     fontFamily: 'Amiri_700Bold',
@@ -2336,6 +2487,28 @@ const styles = StyleSheet.create({
     borderRadius: 24,
     padding: 22,
     alignItems: 'center',
+  },
+  previewCard: {
+    maxWidth: 380,
+  },
+  previewFlag: {
+    fontSize: 23,
+    lineHeight: 30,
+  },
+  previewYield: {
+    fontFamily: 'Amiri_700Bold',
+    fontSize: 31,
+    fontWeight: '700',
+    lineHeight: 42,
+    textAlign: 'center',
+    marginTop: 8,
+  },
+  previewContinuation: {
+    fontFamily: 'Amiri_400Regular',
+    fontSize: 14,
+    lineHeight: 21,
+    textAlign: 'center',
+    marginTop: 6,
   },
   confirmIcon: {
     width: 48,
