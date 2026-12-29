@@ -34,6 +34,7 @@ import {
   getRoundStarter,
   nextPlayerWithSeeds,
   reclaimBoxDuringSetup,
+  simulateFullTurn,
   simulateMove,
   simulateRoundTwoMove,
 } from '@/gameEngine';
@@ -152,6 +153,7 @@ type ScoreBoxProps = {
   isAnimating: boolean;
   onPress: (box: BoxId) => void;
   onPreviewPress: (box: BoxId) => void;
+  onPlayPress: (box: BoxId) => void;
 };
 
 function ScoreBox({
@@ -170,6 +172,7 @@ function ScoreBox({
   isAnimating,
   onPress,
   onPreviewPress,
+  onPlayPress,
 }: ScoreBoxProps) {
   const colors = useColors();
   const blinkOpacity = useRef(new Animated.Value(1)).current;
@@ -313,26 +316,49 @@ function ScoreBox({
         ) : null}
       </Pressable>
       {selectedForPlay ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`معاينة حصاد الخانة التي اختارها ${ownerName}`}
-          onPress={() => onPreviewPress(box)}
-          style={[
-            styles.boxPlayBadge,
-            { backgroundColor: colors.primary, borderColor: colors.card },
-          ]}
-          testID={`box-${box}-preview-play`}
-        >
-          <Text style={styles.boxPlayFlag}>🚩</Text>
-          <Text
-            style={[
-              styles.boxPlayText,
-              { color: colors.primaryForeground },
+        <View style={styles.boxActionControls}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`معاينة الحصاد من خانة ${ownerName}`}
+            disabled={isAnimating}
+            onPress={() => onPreviewPress(box)}
+            style={({ pressed }) => [
+              styles.boxFlagButton,
+              {
+                backgroundColor: colors.secondary,
+                borderColor: colors.border,
+                opacity: pressed ? 0.72 : 1,
+              },
             ]}
+            testID={`box-${box}-preview`}
           >
-            العب
-          </Text>
-        </Pressable>
+            <Text style={styles.boxPlayFlag}>🚩</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`العب من خانة ${ownerName}`}
+            disabled={isAnimating}
+            onPress={() => onPlayPress(box)}
+            style={({ pressed }) => [
+              styles.boxPlayButton,
+              {
+                backgroundColor: colors.primary,
+                borderColor: colors.card,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+            testID={`box-${box}-play`}
+          >
+            <Text
+              style={[
+                styles.boxPlayText,
+                { color: colors.primaryForeground },
+              ]}
+            >
+              العب
+            </Text>
+          </Pressable>
+        </View>
       ) : null}
     </View>
   );
@@ -956,8 +982,17 @@ export default function GameScreen() {
 
   function handlePreviewPress(box: BoxId) {
     if (selectedBoxForPlay !== box) return;
-    const simulation = getMoveSimulation(box);
-    if (!simulation || simulation.result === 'invalid') return;
+    if (phase !== 'round1' && phase !== 'round-play') return;
+    const simulation = simulateFullTurn(
+      board,
+      warehouses,
+      box,
+      activePlayer,
+      phase,
+      boxOwners,
+      purchasedBoxes,
+    );
+    if (simulation.result === 'invalid') return;
 
     setMovePreview({
       box,
@@ -966,14 +1001,13 @@ export default function GameScreen() {
         0,
         simulation.warehouses[activePlayer] - warehouses[activePlayer],
       ),
-      continuesTurn: simulation.result === 'pending',
+      continuesTurn: !simulation.isComplete,
     });
     triggerHaptic();
   }
 
-  function startPreviewedMove() {
-    if (!movePreview) return;
-    const { box } = movePreview;
+  function handlePlayPress(box: BoxId) {
+    if (selectedBoxForPlay !== box) return;
     setMovePreview(null);
     setSelectedBoxForPlay(null);
     executeMove(box);
@@ -1239,6 +1273,7 @@ export default function GameScreen() {
         isAnimating={isAnimating}
         onPress={handleBoxPress}
         onPreviewPress={handlePreviewPress}
+        onPlayPress={handlePlayPress}
       />
     );
   }
@@ -1986,7 +2021,7 @@ export default function GameScreen() {
             <View style={styles.confirmActions}>
               <Pressable
                 accessibilityRole="button"
-                onPress={startPreviewedMove}
+                onPress={() => setMovePreview(null)}
                 style={({ pressed }) => [
                   styles.confirmButton,
                   {
@@ -1994,7 +2029,7 @@ export default function GameScreen() {
                     opacity: pressed ? 0.72 : 1,
                   },
                 ]}
-                testID="start-previewed-move"
+                testID="close-move-preview"
               >
                 <Text
                   style={[
@@ -2002,28 +2037,7 @@ export default function GameScreen() {
                     { color: colors.primaryForeground },
                   ]}
                 >
-                  ابدأ التوزيع
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setMovePreview(null)}
-                style={({ pressed }) => [
-                  styles.cancelButton,
-                  {
-                    backgroundColor: colors.secondary,
-                    opacity: pressed ? 0.72 : 1,
-                  },
-                ]}
-                testID="change-previewed-box"
-              >
-                <Text
-                  style={[
-                    styles.cancelText,
-                    { color: colors.secondaryForeground },
-                  ]}
-                >
-                  اختيار خانة أخرى
+                  إغلاق
                 </Text>
               </Pressable>
             </View>
@@ -2232,21 +2246,35 @@ const styles = StyleSheet.create({
     zIndex: 20,
     elevation: 5,
   },
-  boxPlayBadge: {
+  boxActionControls: {
     position: 'absolute',
-    top: -34,
-    left: -6,
-    right: -6,
-    minHeight: 30,
-    flexDirection: 'row-reverse',
+    top: -36,
+    left: -8,
+    right: -8,
+    minHeight: 34,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    paddingHorizontal: 7,
-    borderWidth: 1,
-    borderRadius: 999,
+    gap: 5,
     zIndex: 10,
     elevation: 6,
+  },
+  boxFlagButton: {
+    minWidth: 34,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderRadius: 17,
+  },
+  boxPlayButton: {
+    minWidth: 48,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+    borderWidth: 1,
+    borderRadius: 17,
   },
   boxPlayFlag: {
     fontSize: 15,

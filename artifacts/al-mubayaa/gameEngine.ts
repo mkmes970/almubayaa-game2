@@ -31,6 +31,22 @@ export type AuctionItem = {
   reAuctionFromRound?: number;
 };
 
+export type AuctionState = {
+  boxOwners: BoxOwners;
+  warehouses: Warehouses;
+  purchasedBoxes: BoxId[];
+  boxLossHistory: BoxLossHistory;
+  auctionItems: AuctionItem[];
+};
+
+export type SetupReclamationState = {
+  board: Board;
+  boxOwners: BoxOwners;
+  warehouses: Warehouses;
+  purchasedBoxes: BoxId[];
+  boxLossHistory: BoxLossHistory;
+};
+
 export const PLAYER_ORDER: PlayerId[] = ['A', 'B', 'C'];
 
 export const PLAYER_BOXES: Record<PlayerId, readonly BoxId[]> = {
@@ -56,6 +72,10 @@ export type MoveSimulation = {
   pendingBox: BoxId | null;
   lastBox: BoxId | null;
   capturedCounts: number[];
+};
+
+export type FullTurnSimulation = MoveSimulation & {
+  isComplete: boolean;
 };
 
 export function createInitialBoard(): Board {
@@ -263,6 +283,143 @@ export function computeAuctionItems(
   }
 
   return items;
+}
+
+export function reclaimBoxDuringSetup(
+  state: SetupReclamationState,
+  box: BoxId,
+  player: PlayerId,
+): SetupReclamationState {
+  return {
+    board: { ...state.board, [box]: 10 },
+    boxOwners: { ...state.boxOwners, [box]: player },
+    warehouses: { ...state.warehouses, [player]: state.warehouses[player] - 10 },
+    purchasedBoxes: state.purchasedBoxes.filter(
+      (purchased) => purchased !== box,
+    ),
+    boxLossHistory: {
+      A: state.boxLossHistory.A.filter((entry) => entry.box !== box),
+      B: state.boxLossHistory.B.filter((entry) => entry.box !== box),
+      C: state.boxLossHistory.C.filter((entry) => entry.box !== box),
+    },
+  };
+}
+
+export function completeFreeSplit(
+  state: AuctionState,
+  item: AuctionItem,
+  chosenPlayer: PlayerId,
+  roundNumber: number,
+): AuctionState | null {
+  const { originalOwner } = item;
+  const otherOpponent = PLAYER_ORDER.find(
+    (player) => player !== originalOwner && player !== chosenPlayer,
+  );
+  if (!otherOpponent) return null;
+
+  const sibling = state.auctionItems.find(
+    (candidate) =>
+      candidate.box !== item.box &&
+      candidate.mode === 'free-split' &&
+      candidate.originalOwner === originalOwner,
+  );
+
+  const updatedOwners: BoxOwners = {
+    ...state.boxOwners,
+    [item.box]: chosenPlayer,
+    ...(sibling ? { [sibling.box]: otherOpponent } : {}),
+  };
+
+  const boxesAssigned = sibling ? [item.box, sibling.box] : [item.box];
+  const updatedPurchased = [...state.purchasedBoxes];
+  for (const assignedBox of boxesAssigned) {
+    if (!updatedPurchased.includes(assignedBox)) {
+      updatedPurchased.push(assignedBox);
+    }
+  }
+
+  const existingHistory = state.boxLossHistory[originalOwner].filter(
+    (entry) => !boxesAssigned.includes(entry.box),
+  );
+  const updatedLossHistory: BoxLossHistory = {
+    ...state.boxLossHistory,
+    [originalOwner]: [
+      ...existingHistory,
+      ...boxesAssigned.map((assignedBox) => ({
+        box: assignedBox,
+        lostInRound: roundNumber,
+        acquisition: 'free-split' as const,
+      })),
+    ],
+  };
+
+  return {
+    boxOwners: updatedOwners,
+    // Free assignments change ownership, but do not move beads between warehouses.
+    warehouses: { ...state.warehouses },
+    purchasedBoxes: updatedPurchased,
+    boxLossHistory: updatedLossHistory,
+    auctionItems: state.auctionItems.filter(
+      (candidate) => !boxesAssigned.includes(candidate.box),
+    ),
+  };
+}
+
+export function completePaidPurchase(
+  state: AuctionState,
+  item: AuctionItem,
+  buyer: PlayerId,
+  amount: number,
+  roundNumber: number,
+): AuctionState | null {
+  if (!Number.isSafeInteger(amount) || amount < 0) return null;
+
+  const seller = PLAYER_ORDER.find(
+    (player) => player !== item.originalOwner && player !== buyer,
+  );
+  if (!seller) return null;
+
+  const existingEntry = state.boxLossHistory[item.originalOwner].find(
+    (entry) => entry.box === item.box,
+  );
+  const lostRound =
+    item.reAuctionFromRound ??
+    existingEntry?.lostInRound ??
+    roundNumber;
+
+  const updatedOwnerHistory = existingEntry
+    ? state.boxLossHistory[item.originalOwner].map((entry) =>
+        entry.box === item.box
+          ? { ...entry, lostInRound: lostRound, acquisition: 'paid' as const }
+          : entry,
+      )
+    : [
+        ...state.boxLossHistory[item.originalOwner],
+        {
+          box: item.box,
+          lostInRound: lostRound,
+          acquisition: 'paid' as const,
+        },
+      ];
+
+  return {
+    boxOwners: { ...state.boxOwners, [item.box]: buyer },
+    warehouses: {
+      ...state.warehouses,
+      [buyer]: state.warehouses[buyer] - amount,
+      [seller]: state.warehouses[seller] + amount,
+    },
+    purchasedBoxes: state.purchasedBoxes.includes(item.box)
+      ? [...state.purchasedBoxes]
+      : [...state.purchasedBoxes, item.box],
+    boxLossHistory: {
+      ...state.boxLossHistory,
+      [item.originalOwner]: updatedOwnerHistory,
+    },
+    auctionItems: state.auctionItems.filter(
+      (candidate) => candidate.box !== item.box,
+    ),
+  };
 }
 
 function isCapturableEven(count: number): boolean {
@@ -474,6 +631,68 @@ export function simulateRoundTwoMove(
     pendingBox: lastBox,
     lastBox,
     capturedCounts: [],
+  };
+}
+
+export function simulateFullTurn(
+  startingBoard: Board,
+  startingWarehouses: Warehouses,
+  selectedBox: BoxId,
+  player: PlayerId,
+  round: 'round1' | 'round-play',
+  owners: BoxOwners = createInitialBoxOwners(),
+  purchasedBoxes: readonly BoxId[] = [],
+): FullTurnSimulation {
+  const simulate = (
+    currentBoard: Board,
+    currentWarehouses: Warehouses,
+    box: BoxId,
+  ) =>
+    round === 'round1'
+      ? simulateMove(currentBoard, currentWarehouses, box, player)
+      : simulateRoundTwoMove(
+          currentBoard,
+          currentWarehouses,
+          box,
+          player,
+          owners,
+          purchasedBoxes,
+        );
+
+  let current = simulate(startingBoard, startingWarehouses, selectedBox);
+  const actions = [...current.actions];
+  const capturedCounts = [...current.capturedCounts];
+  const seenStates = new Set<string>();
+
+  while (current.result === 'pending' && current.pendingBox) {
+    const stateKey = JSON.stringify([
+      current.pendingBox,
+      current.board,
+      current.warehouses,
+    ]);
+    if (seenStates.has(stateKey)) {
+      return { ...current, actions, capturedCounts, isComplete: false };
+    }
+    seenStates.add(stateKey);
+
+    const next = simulate(
+      current.board,
+      current.warehouses,
+      current.pendingBox,
+    );
+    if (next.result === 'invalid') {
+      return { ...current, actions, capturedCounts, isComplete: false };
+    }
+    actions.push(...next.actions);
+    capturedCounts.push(...next.capturedCounts);
+    current = next;
+  }
+
+  return {
+    ...current,
+    actions,
+    capturedCounts,
+    isComplete: current.result === 'captured',
   };
 }
 
